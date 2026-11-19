@@ -155,7 +155,7 @@ protocol and are not covered.
 
 `get_ev_status` reads your VW group electric vehicle (VW ID.3, e-Golf, e-Up,
 and Audi/Skoda/Seat/Cupra models) from the **VW EU Data Act portal**
-(`https://eu-data-act.drivesomethinggreater.com`) — the same data source evcc's
+(`https://eu-data-act.vwgroup-datahub.com`) — the same data source evcc's
 `drivesomethinggreater` vehicle type uses, since VW retired third-party access
 to the old WeConnect app API. There is no standalone Go library for the portal;
 the client in `cmd/vw.go` is a minimal port of evcc's implementation.
@@ -359,7 +359,7 @@ network.
 - **Pets: login failed** — check `sources.pets` `email`/`password` (your Sure
   Petcare account credentials — the app login).
 - **EV: "no EU Data Act data request is configured"** — complete the one-time
-  portal setup (log in at https://eu-data-act.drivesomethinggreater.com, link
+  portal setup (log in at https://eu-data-act.vwgroup-datahub.com, link
   the vehicle, enable the continuous data request).
 - **EV: data is hours old** — the portal only delivers data while the car is
   active (driving or charging); this is expected for a parked car.

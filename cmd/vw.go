@@ -48,7 +48,7 @@ import (
 //     walking back a few datasets when the newest one lacks the SoC point.
 
 const (
-	defaultVWPortalURL   = "https://eu-data-act.drivesomethinggreater.com"
+	defaultVWPortalURL   = "https://eu-data-act.vwgroup-datahub.com"
 	defaultVWIdentityURL = "https://identity.vwgroup.io"
 	vwAuthorizePath      = "/oidc/v1/authorize"
 	vwScope              = "openid cars profile"

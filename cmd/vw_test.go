@@ -747,7 +747,7 @@ func TestVWParseCredentials(t *testing.T) {
 }
 
 func TestVWIsUserPage(t *testing.T) {
-	const portal = "eu-data-act.drivesomethinggreater.com"
+	const portal = "eu-data-act.vwgroup-datahub.com"
 	cases := []struct {
 		uri  string
 		want bool

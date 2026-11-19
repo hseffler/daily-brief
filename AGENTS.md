@@ -135,7 +135,7 @@ systemd timer. Project layout follows hostmonitor conventions.
   the block suggests re-watching **heute (19:00)** in the ZDF Mediathek.
 - **EV** (`get_ev_status`): **VW group vehicles (ID.3, e-Golf, e-Up, Audi,
   Skoda, Seat, Cupra)** via the **EU Data Act portal**
-  (`https://eu-data-act.drivesomethinggreater.com`) — the same source as
+  (`https://eu-data-act.vwgroup-datahub.com`) — the same source as
   evcc's `drivesomethinggreater` vehicle type (`vehicle/vw/eudataact` in the
   evcc repo), since VW retired third-party WeConnect API access. There is no
   standalone Go library for the portal; `vw.go` is a minimal port of evcc's

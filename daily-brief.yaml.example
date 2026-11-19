@@ -115,7 +115,7 @@ sources:
 
   # Electric vehicle (VW group: VW ID models, Audi, Skoda, Seat, Cupra).
   # Reads battery state of charge, range and charging status from the VW
-  # group "EU Data Act" portal (https://eu-data-act.drivesomethinggreater.com)
+  # group "EU Data Act" portal (https://eu-data-act.vwgroup-datahub.com)
   # — the same source evcc's "drivesomethinggreater" vehicle type uses, since
   # VW retired third-party access to the WeConnect app API.
   # Prerequisite (one-time, in a browser): log in at the portal with your
@@ -130,7 +130,7 @@ sources:
     password: "YOUR_VW_ID_PASSWORD"
     # vin: "WVWZZZ..."                 # optional: select the vehicle by VIN (first linked vehicle when empty)
     timeout_seconds: 30
-    # portal_url: "https://eu-data-act.drivesomethinggreater.com"  # only override for proxies/tests
+    # portal_url: "https://eu-data-act.vwgroup-datahub.com"  # only override for proxies/tests
     # identity_url: "https://identity.vwgroup.io"                  # only override for proxies/tests
 
   # TV news: check the coming day's program of ARD (Das Erste) and ZDF — do

@@ -19,7 +19,7 @@ import (
 //
 // DAILY_BRIEF_CONFIG overrides the config path (default ../daily-brief.yaml).
 // Prerequisites: sources.ev enabled in the config, and the one-time portal
-// setup done in a browser (log in at https://eu-data-act.drivesomethinggreater.com,
+// setup done in a browser (log in at https://eu-data-act.vwgroup-datahub.com,
 // confirm the consent screen, link the vehicle, enable the continuous data
 // request).
 func TestLiveVWReadout(t *testing.T) {

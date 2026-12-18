@@ -9,9 +9,12 @@
 # Get a key at https://console.mistral.ai/
 mistral:
   api_key: "YOUR_MISTRAL_API_KEY"
-  model: "mistral-large-4"               # e.g. mistral-large-4, mistral-medium-latest, mistral-small-latest, ministral-8b-latest
+  model: "mistral-5-flash"               # e.g. mistral-5-flash, mistral-5-nano, mistral-large-4, mistral-medium-latest, ministral-8b-latest
   # base_url: "https://api.mistral.ai/v1"  # only override for proxies/tests
-  temperature: 0.3                     # creativity; omit for the default (0.3), 0 = fully deterministic, max 2
+  # Creativity, 0-2; omit for the default (0.3), 0 = fully deterministic.
+  # The Mistral 5 reasoning models (mistral-5-flash, mistral-5-nano) reject any
+  # temperature other than 1.0 — always set 1.0 when using them.
+  temperature: 1.0
   max_iterations: 12                   # max agent loop iterations per run
 
 # The brief itself.

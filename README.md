@@ -97,7 +97,8 @@ comments. The important ones:
 | Key | Purpose |
 | --- | --- |
 | `mistral.api_key` | Mistral API key (https://console.mistral.ai/) |
-| `mistral.model` | e.g. `mistral-large-4`, `mistral-medium-latest`, `mistral-small-latest` |
+| `mistral.model` | e.g. `mistral-5-flash`, `mistral-5-nano`, `mistral-large-4`, `mistral-medium-latest` |
+| `mistral.temperature` | 0–2, default 0.3; the Mistral 5 reasoning models (`mistral-5-flash`, `mistral-5-nano`) only accept `1.0` |
 | `brief.language` | `en` or `de` |
 | `prompts.system` / `prompts.user` | prompt templates (see below) |
 | `sources.web` | list of `{name, url}` news pages or RSS feeds |

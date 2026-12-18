@@ -207,8 +207,11 @@ systemd timer. Project layout follows hostmonitor conventions.
   `mistral.temperature` 0–2) so a bad value fails at startup instead of
   panicking on a slice bound or silently disabling a timeout.
   `mistral.temperature` is a `*float64`: an explicit `0` (deterministic) is
-  distinct from unset (default 0.3). Keep the config file mode 600 — it
-  contains secrets.
+  distinct from unset (default 0.3). The Mistral 5 reasoning models
+  (`mistral-5-flash`, `mistral-5-nano`) reject any `temperature` other than
+  1.0 at the API ("temperature is controlled by reasoning_effort"), so configs
+  using them must set `temperature: 1.0` — the example config does. Keep the
+  config file mode 600 — it contains secrets.
 - **Prompts live in the config**: `prompts.system` / `prompts.user` are
   templates with `{date}`, `{language}` and `{sources}` placeholders
   (`renderPrompt` in `main.go`). The `{sources}` block is generated from the

@@ -127,7 +127,8 @@ func utf16Len(s string) int {
 // well-formed when sent with parse_mode=HTML. A tag straddling the limit is
 // kept whole, which can push that chunk a few units past maxLen — but never
 // past maxLen+tagSlackUnits, so even an unclosed tag cannot produce a chunk
-// exceeding Telegram's hard limit.
+// exceeding Telegram's hard limit. No character is dropped at a boundary:
+// strings.Join(chunks, "") always reassembles the input.
 func splitTelegram(text string, maxLen int) []string {
 	runes := []rune(text)
 	if utf16Len(text) <= maxLen {
@@ -161,17 +162,27 @@ func splitTelegram(text string, maxLen int) []string {
 			continue
 		}
 		cut := i
+		newlineCut := false
 		if lastNL > start && lastNLUnits >= maxLen/2 {
-			cut = lastNL
+			// Break after the newline so no character is lost: the chunks
+			// must reassemble the original message exactly.
+			cut = lastNL + 1
+			newlineCut = true
 		}
 		chunks = append(chunks, string(runes[start:cut]))
 		start = cut
-		for start < len(runes) && runes[start] == '\n' {
-			start++
-		}
 		i = start
 		units = 0
 		lastNL = -1
+		if newlineCut {
+			// A newline is only recorded outside a tag, so the new start is
+			// never mid-tag: reset and let the rescan re-derive the state
+			// (a tag that opened after the newline is rediscovered).
+			inTag = false
+		}
+		// A hard cut at i carries inTag: the next chunk may start mid-tag
+		// (unclosed-tag slack overflow) and must keep treating the remnant
+		// as tag content until its closing '>'.
 	}
 	if start < len(runes) {
 		chunks = append(chunks, string(runes[start:]))
@@ -208,7 +219,25 @@ func (t *TelegramSender) sendChunk(ctx context.Context, text, parseMode string) 
 
 		resp, err := t.httpClient.Do(req)
 		if err != nil {
-			return fmt.Errorf("Telegram API request failed: %w", err)
+			// Transient network failures are retried like 5xx responses;
+			// the error is scrubbed of the bot token first (see scrubToken).
+			lastErr = fmt.Errorf("Telegram API request failed: %w", t.scrubToken(err))
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if attempt == telegramMaxAttempts {
+				return lastErr
+			}
+			delay := time.Duration(attempt) * t.backoffBase
+			t.logger.WithFields(logrus.Fields{
+				"attempt": attempt,
+				"delay":   delay,
+				"err":     lastErr,
+			}).Warn("Telegram request failed transiently, retrying")
+			if !sleepCtx(ctx, delay) {
+				return ctx.Err()
+			}
+			continue
 		}
 
 		if resp.StatusCode == http.StatusOK {
@@ -226,6 +255,9 @@ func (t *TelegramSender) sendChunk(ctx context.Context, text, parseMode string) 
 				"attempt":     attempt,
 				"retry_after": retryAfter,
 			}).Warn("rate limited by Telegram, backing off")
+			if attempt == telegramMaxAttempts {
+				return lastErr
+			}
 			if !sleepCtx(ctx, retryAfter) {
 				return ctx.Err()
 			}
@@ -253,6 +285,20 @@ func (t *TelegramSender) sendChunk(ctx context.Context, text, parseMode string) 
 		}
 	}
 	return lastErr
+}
+
+// scrubToken removes the bot token from an error before it is returned or
+// logged: http.Client.Do fails with a *url.Error whose text embeds the full
+// request URL — and apiURL contains the token (.../bot<token>/sendMessage).
+func (t *TelegramSender) scrubToken(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+	if strings.Contains(err.Error(), t.token) {
+		return errors.New(strings.ReplaceAll(err.Error(), t.token, "***"))
+	}
+	return err
 }
 
 // sleepCtx waits for d or until ctx is done; it reports whether the full
@@ -285,8 +331,11 @@ func isEntityParseError(err error) bool {
 		strings.Contains(apiErr.body, "can't parse entities")
 }
 
-// htmlTagPattern matches HTML tags for the plain-text fallback.
-var htmlTagPattern = regexp.MustCompile(`<[^>]*>`)
+// htmlTagPattern matches only the HTML tags Telegram supports. The
+// plain-text fallback must not eat legitimate angle-bracket text like
+// "a < b > c" — which is exactly the kind of input that triggers the
+// fallback in the first place.
+var htmlTagPattern = regexp.MustCompile(`</?(?:b|strong|i|em|u|ins|s|strike|del|a|code|pre|blockquote|span|tg-spoiler)(?:\s[^>]*)?>`)
 
 // stripHTMLTags removes HTML tags; used when Telegram rejects the markup.
 func stripHTMLTags(s string) string {
@@ -294,16 +343,22 @@ func stripHTMLTags(s string) string {
 }
 
 // telegramRetryAfter parses the retry_after parameter (seconds) from a 429
-// response, falling back to a small fixed delay.
+// response, falling back to a small fixed delay. The result is clamped so a
+// absurd server value cannot stall the run (the run context bounds it too).
 func telegramRetryAfter(resp *http.Response) time.Duration {
 	const fallback = 2 * time.Second
+	const maxRetryAfter = 5 * time.Minute
 	var body struct {
 		Parameters struct {
 			RetryAfter int `json:"retry_after"`
 		} `json:"parameters"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err == nil && body.Parameters.RetryAfter > 0 {
-		return time.Duration(body.Parameters.RetryAfter) * time.Second
+		d := time.Duration(body.Parameters.RetryAfter) * time.Second
+		if d > maxRetryAfter {
+			d = maxRetryAfter
+		}
+		return d
 	}
 	return fallback
 }

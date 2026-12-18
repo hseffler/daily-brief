@@ -2,7 +2,8 @@ package main
 
 import (
 	"context"
-
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -366,5 +367,162 @@ func TestSplitTelegramUnclosedTagIsBounded(t *testing.T) {
 	}
 	if strings.Join(chunks, "") != text {
 		t.Error("chunks should reassemble the original text")
+	}
+}
+
+func TestSplitTelegramNewlineBoundaries(t *testing.T) {
+	// Newlines at a chunk boundary must not be dropped: the chunks must
+	// reassemble the input exactly (regression test — the newline was
+	// previously eaten by the cut and the leading-newline skip).
+	t.Run("newline just before the limit", func(t *testing.T) {
+		text := strings.Repeat("a", 3900) + "\n" + strings.Repeat("b", 200)
+		chunks := splitTelegram(text, 4000)
+		if strings.Join(chunks, "") != text {
+			t.Errorf("reassembly lost characters: join len %d, want %d", len(strings.Join(chunks, "")), len(text))
+		}
+		if len(chunks) != 2 || !strings.HasSuffix(chunks[0], "\n") {
+			t.Errorf("expected the break after the newline, got %d chunks (first ends %q)", len(chunks), chunks[0][len(chunks[0])-5:])
+		}
+	})
+
+	t.Run("many newlines across several chunks", func(t *testing.T) {
+		text := strings.Repeat("word \n", 1500) // 9000 units, a newline every 6
+		chunks := splitTelegram(text, 4000)
+		if len(chunks) < 3 {
+			t.Fatalf("expected >= 3 chunks, got %d", len(chunks))
+		}
+		if strings.Join(chunks, "") != text {
+			t.Errorf("reassembly lost characters: join len %d, want %d", len(strings.Join(chunks, "")), len(text))
+		}
+		for i, c := range chunks {
+			if utf16Len(c) > 4000+tagSlackUnits {
+				t.Errorf("chunk %d too long: %d UTF-16 units", i, utf16Len(c))
+			}
+		}
+	})
+
+	t.Run("consecutive newlines at the boundary", func(t *testing.T) {
+		text := strings.Repeat("a", 3990) + "\n\n\n" + strings.Repeat("b", 100)
+		chunks := splitTelegram(text, 4000)
+		if strings.Join(chunks, "") != text {
+			t.Errorf("reassembly lost characters: join len %d, want %d", len(strings.Join(chunks, "")), len(text))
+		}
+	})
+}
+
+func TestStripHTMLTags(t *testing.T) {
+	// Only Telegram-supported tags are stripped; legitimate angle-bracket
+	// text (the very input that triggers the plain-text fallback) survives.
+	in := "📧 <b>Emails</b>\n▪ a < b > c & <pre>monospace</pre> <3"
+	want := "📧 Emails\n▪ a < b > c & monospace <3"
+	if got := stripHTMLTags(in); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// roundTripFunc adapts a function to http.RoundTripper for tests.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestTelegramSendScrubsTokenAndRetriesNetworkErrors(t *testing.T) {
+	// A network-level failure must (a) be retried and (b) never leak the bot
+	// token into the error text — url.Error embeds the request URL, which
+	// contains the token.
+	const token = "SECRET-BOT-TOKEN"
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls < 3 {
+			return nil, &url.Error{Op: "Post", URL: r.URL.String(), Err: errors.New("dial tcp: connection refused")}
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+		}, nil
+	})}
+
+	sender := NewTelegramSender(token, "chat42", client, testLogger())
+	sender.backoffBase = time.Millisecond
+
+	if err := sender.Send(context.Background(), "hello"); err != nil {
+		t.Fatalf("Send should succeed after network retries: %v", err)
+	}
+	if calls != 3 {
+		t.Errorf("expected 3 attempts (2 failures + 1 success), got %d", calls)
+	}
+}
+
+func TestTelegramSendErrorNeverContainsToken(t *testing.T) {
+	const token = "SECRET-BOT-TOKEN"
+
+	t.Run("token in the request URL (url.Error)", func(t *testing.T) {
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, &url.Error{Op: "Post", URL: r.URL.String(), Err: errors.New("dial tcp: connection refused")}
+		})}
+		sender := NewTelegramSender(token, "chat42", client, testLogger())
+		sender.backoffBase = time.Millisecond
+
+		err := sender.Send(context.Background(), "hello")
+		if err == nil {
+			t.Fatal("expected an error when all attempts fail")
+		}
+		if strings.Contains(err.Error(), token) {
+			t.Errorf("error leaks the bot token: %v", err)
+		}
+	})
+
+	t.Run("token inside the wrapped error message", func(t *testing.T) {
+		// The ReplaceAll branch of scrubToken: the token appears in the
+		// error text itself, not (only) in the URL.
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, errors.New("dial failed for " + token)
+		})}
+		sender := NewTelegramSender(token, "chat42", client, testLogger())
+		sender.backoffBase = time.Millisecond
+
+		err := sender.Send(context.Background(), "hello")
+		if err == nil {
+			t.Fatal("expected an error when all attempts fail")
+		}
+		if strings.Contains(err.Error(), token) {
+			t.Errorf("error leaks the bot token: %v", err)
+		}
+	})
+}
+
+func TestTelegramSend429OnFinalAttemptReturnsImmediately(t *testing.T) {
+	// Always rate-limited: after the last attempt the error must be returned
+	// without one more pointless retry_after sleep.
+	var mu sync.Mutex
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"ok":false,"parameters":{"retry_after":1}}`))
+	}))
+	defer srv.Close()
+
+	sender := NewTelegramSender("tok", "chat42", srv.Client(), testLogger())
+	sender.apiURL = srv.URL
+
+	start := time.Now()
+	err := sender.Send(context.Background(), "hello")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected an error when always rate-limited")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if requests != telegramMaxAttempts {
+		t.Errorf("expected %d requests, got %d", telegramMaxAttempts, requests)
+	}
+	// Two retry_after=1 sleeps max; a third sleep on the final attempt
+	// would push this over ~3s.
+	if elapsed > 2500*time.Millisecond {
+		t.Errorf("final attempt slept pointlessly: elapsed %v", elapsed)
 	}
 }

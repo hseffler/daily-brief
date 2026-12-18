@@ -162,6 +162,7 @@ sources:
     enabled: true
     email: "you@example.com"             # your Sure Petcare account email
     password: "YOUR_SUREPETCARE_PASSWORD"
+    timezone: "Europe/Berlin"            # IANA zone for the rendered times (default Europe/Berlin)
 
 # Delivery: the brief is sent to this Telegram chat (and printed to stdout).
 # Create a bot via @BotFather; get the chat id from

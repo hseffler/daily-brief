@@ -47,8 +47,12 @@ systemd timer. Project layout follows hostmonitor conventions.
   sources + user prompt) to Mistral `chat/completions` with `tools`,
   `tool_choice=auto` and `parallel_tool_calls=true`.
 - Requested tool calls are executed **in parallel** when they have different
-  names (they are independent); same-name calls are serialized per name,
-  because a tool may keep per-call state. Results
+  names (they are independent); same-name calls are serialized per name
+  (a capacity-1 channel semaphore), because a tool may keep per-call state.
+  The semaphore acquire and the final wait are **cancellation-aware** — a
+  tool that ignores its context cannot stall the run past the deadline — and
+  a panicking tool is recovered into error text for the model instead of
+  crashing the process. Results
   are appended as `role=tool` messages in request order.
 - `finish_reason: "length"` (token limit) on a final message logs a warning —
   the possibly truncated brief is still delivered.
@@ -60,34 +64,58 @@ systemd timer. Project layout follows hostmonitor conventions.
 ### 2. Sources (all configured in YAML, never hard-coded)
 - **Web** (`fetch_webpage`): HTTP GET with a browser User-Agent, charset
   transcoding (`x/net/html/charset`), HTML→readable text via goquery (drops
-  script/style/nav/footer/..., keeps `<article>` headings+teasers, capped at
+  script/style/nav/footer/..., keeps `<article>` headings+teasers as one
+  heading line plus one body line per article — the heading is removed from
+  the body text so it is not duplicated; only the site-level `body > header`
+  is dropped, an article-nested `<header>` keeps its headline; capped at
   `web_fetch.max_chars`, default 8000). A JSON `Content-Type` is rejected with
-  a clear error (not a page/feed). **RSS feeds** (detected by `<item>`
-  elements) and **Atom feeds** (detected by `<entry>` elements) are rendered
+  a clear error (not a page/feed; compared case-insensitively). **Fetch
+  policy**: only public **https** URLs are fetched — plain http and
+  private/loopback/link-local/non-public addresses are refused, on the
+  initial URL and every redirect hop. The IP check is enforced **at dial
+  time** (`publicOnlyDialContext` dials only the public resolved addresses),
+  so a DNS answer cannot change between check and connect (rebinding);
+  `validateWebFetchURL` additionally refuses bad URLs early with a clear
+  error — because the URL comes from the LLM and a prompt-injected page must
+  not be able to probe the LAN. (Tests
+  call `fetchWebpage` directly, below the policy check in the tool's `Run`.)
+  **RSS feeds** (detected by `<item>` elements) and **Atom feeds** (detected
+  by `<entry>` elements) are rendered
   as a simple bullet list of headlines (`- Title`). This is how zeit.de
   (bot-protected on the main site), taz and WELT are read — via their RSS
   feeds on separate domains.
 - **Weather** (`get_weather_forecast`): Open-Meteo forecast API (free, no API
   key; uses DWD ICON models for Central Europe). Returns per-day: WMO weather
   code mapped to text, min/max temperature, precipitation amount and
-  probability max, and sunshine duration (seconds converted to hours). The
+  probability max, and sunshine duration (seconds converted to hours). Values
+  the API returns as JSON `null` (unavailable) are decoded as absent
+  (pointer slices) and omitted from the output — a real 0 is still shown.
+  The
   brief renders this as a compact 7-day monospace table inside `<pre>` tags
   with weather emojis.
 - **Email** (`get_new_emails`): Posteo IMAP over TLS (`posteo.de:993`,
   go-imap v1). Mailbox opened **read-only**. Two-phase UID FETCH: metadata
   first, full bodies only for messages ≤ 512 KiB. Snippets come from the
   first `text/plain` MIME part with quoted-printable/base64 decoding
-  (stdlib `net/mail` + `mime/multipart`). New-mail detection is
+  (stdlib `net/mail` + `mime/multipart`); HTML-only mails fall back to their
+  first `text/html` part with tags stripped (a mail with no textual part
+  yields an empty snippet, never raw MIME). New-mail detection is
   **stateless**: IMAP `SEARCH SINCE now - email.since_hours` (default 24h) —
   note IMAP `SINCE` compares calendar dates only (RFC 3501), so at the 05:00
   run the window effectively covers everything since yesterday 00:00 (up to
   ~29h), not a true rolling 24h. No state file, no dedupe; a delayed or
   repeated run may re-report mails from the window.
-  Posteo requires an **app password**. The fetch limit is `max(4 x
+  "Newest" is decided by the IMAP **internal date** (`INTERNALDATE`, fetched
+  with the metadata), falling back to the envelope `Date:` header — the
+  sender-controlled header must not decide ordering (a missing `Date:` would
+  sort a mail oldest). The fetch limit is `max(4 x
   max_messages, 100)` and the brief cap (`max_messages`) keeps the newest
-  mails of the window. `FetchNew` runs the blocking go-imap work in a
-  goroutine and abandons it on ctx timeout (go-imap v1 calls are not
-  cancellable; the leak is bounded by the run-once process).
+  mails of the window. Body snippets are computed as each body arrives
+  (small channel buffer for backpressure) and only the snippets are retained,
+  not the raw bodies. Posteo requires an **app
+  password**. `FetchNew` runs the blocking go-imap work in a goroutine and
+  abandons it on ctx timeout (go-imap v1 calls are not cancellable; the leak
+  is bounded by the run-once process).
 - **SMA PV** (`get_pv_status`): **SMA Speedwire (UDP :9522) only**, using the
   same library as evcc — `gitlab.com/bboehmke/sunny` v0.17.0 (Apache-2.0).
   No external exporter. Two device families: battery-capable inverters
@@ -107,8 +135,13 @@ systemd timer. Project layout follows hostmonitor conventions.
   today), `PvEnergyTotalKWh`/`ActiveEnergyPlusKWh` (total yield),
   `BatteryEnergyChargeKWh`/`BatteryEnergyDischargeKWh`,
   `GridEnergyImportKWh`/`GridEnergyExportKWh` (energy meters: raw Ws ÷
-  3600000). Grid power is only reported when the device actually measures it
+  3600000 — the raw-counter fallback applies **only to energy meters**: on a
+  plain inverter `ActiveEnergyPlus` is the PV yield counter, already used as
+  total yield, and must not be reported as grid import). Grid power is only
+  reported when the device actually measures it
   (`HasGridPower`): plain inverters without an Energy Meter get an n/a line.
+  LAN discovery closes every non-matching discovered device (each registers a
+  receiver on the shared connection).
 - **TV** (`get_tv_news_schedule`): **ARD (Das Erste) and ZDF** evening news via
   the broadcasters' public program APIs (no account): ARD
   `https://programm-api.ard.de/program/api/program?day=YYYY-MM-DD` (channel
@@ -127,7 +160,11 @@ systemd timer. Project layout follows hostmonitor conventions.
   "heute journal update" (aired on some days, e.g. Mondays at 23:50) is a
   different program and is not matched as heute journal. A failing source does
   not lose the other; the output carries per-source error lines, and the tool
-  only fails when both sources fail. The brief section renders the editions as
+  only fails when both sources fail. **Schema drift is a source error, not
+  "not airing today"**: a missing/renamed response key (`channels`,
+  `http://zdf.de/rels/cmdm/broadcasts`) or a missing `daserste` channel is
+  detected explicitly (`requireJSONKey`) and reported via the per-source
+  error lines. The brief section renders the editions as
   a compact
   monospace `<pre>` block (ready to copy and paste, like the weather table),
   one line per edition: start–end time · channel · show, with a trailing ⏰ on
@@ -159,7 +196,13 @@ systemd timer. Project layout follows hostmonitor conventions.
   fallbacks `battery_level_HV.value`, `state_of_charge`, `hv_soc` (same
   priority as evcc). Range (ID.3 GUID `0ca40e18-...`), charge status (evcc's
   StatusA/B/C mapping) and odometer come from the same dataset. The tool
-  output always states the age of the data.
+  output always states the age of the data. Login errors are surfaced
+  precisely: a wrong password re-renders the credentials page with HTTP 200
+  and an embedded error, which is returned as-is (not misreported as a
+  missing browser consent); a credentials page missing
+  `identifierUrl`/`postAction` fails with a layout-change error; a bare `[]`
+  vehicle/dataset list yields the friendly "no vehicles linked" / "no
+  datasets yet" messages.
 - **Pets** (`get_pet_status`): **SureFlap cat flap (Connect line: Cat Flap
   Connect + Sure Petcare Hub)** via the **Sure Petcare cloud API**, using the
   [gosure](https://github.com/perbu/go-sure) Go library (BSD-3-Clause).
@@ -170,7 +213,9 @@ systemd timer. Project layout follows hostmonitor conventions.
   last changed). The client is wrapped behind the `petFetcher` interface
   (fakes in tests). The location is tracked by the flap (every passage
   updates it; it can be overridden manually in the app) — a cat that goes
-  through a window or door is not accounted for. Library quirks: no context
+  through a window or door is not accounted for. Times render in the
+  configured `sources.pets.timezone` (default `Europe/Berlin`, same as TV) —
+  not `time.Local`, since a systemd host may run UTC. Library quirks: no context
   support (a fixed 30s HTTP timeout bounds the call), no re-login on an
   expired token, and a new random device id per client (each run registers a
   new device on the account, visible in the app).
@@ -182,14 +227,23 @@ systemd timer. Project layout follows hostmonitor conventions.
   split into ≤4000-UTF-16-unit chunks (Telegram counts the 4096 hard limit in
   UTF-16 code units, so astral emoji count double; rune-safe so no multi-byte
   character is split, newline-preferred, never splitting inside an HTML tag,
-  with a bounded tag slack so even an unclosed tag stays under the limit),
+  with a bounded tag slack so even an unclosed tag stays under the limit;
+  no character is dropped at a boundary — `strings.Join(chunks, "")`
+  reassembles the input exactly),
   retries up to 3 attempts per chunk on HTTP 429 (server-advised
-  `retry_after`) and on HTTP 5xx (linear backoff), and a plain-text fallback
-  (tags stripped, no parse mode) when Telegram answers 400 "can't parse
-  entities".
+  `retry_after`, clamped to 5 min; no pointless sleep on the final attempt),
+  on HTTP 5xx and on transient network errors (linear backoff), and a
+  plain-text fallback (only Telegram-supported tags stripped, so legitimate
+  angle-bracket text survives; no parse mode) when Telegram answers 400
+  "can't parse entities". Error texts are scrubbed of the bot token (a
+  `*url.Error` embeds the request URL, which contains it). Delivery uses a
+  fresh 2-minute deadline derived from the signal context — the 15-minute
+  run context may be nearly expired after a long generation.
 - The Mistral client likewise retries one `chat/completions` call up to 3
   times on transient failures (HTTP 429/5xx with backoff honoring
-  `Retry-After`, network errors); permanent 4xx errors are returned at once.
+  `Retry-After` — integer seconds or HTTP date — and transient network
+  errors); permanent 4xx errors, context cancellation and TLS certificate
+  errors are returned at once.
 - If brief generation fails, a short HTML-escaped failure notice is sent to
   the Telegram chat (fresh 60s deadline) before the run exits non-zero, so a
   failed daily run is never silent.
@@ -207,7 +261,10 @@ systemd timer. Project layout follows hostmonitor conventions.
   `mistral.temperature` 0–2) so a bad value fails at startup instead of
   panicking on a slice bound or silently disabling a timeout.
   `mistral.temperature` is a `*float64`: an explicit `0` (deterministic) is
-  distinct from unset (default 0.3). The Mistral 5 reasoning models
+  distinct from unset (default 0.3). `sources.weather.latitude`/
+  `longitude` are `*float64` too, so an explicit `(0,0)` (a valid
+  coordinate) is distinct from unset. `sources.pets.timezone` defaults to
+  `Europe/Berlin` and is validated as an IANA zone. The Mistral 5 reasoning models
   (`mistral-5-flash`, `mistral-5-nano`) reject any `temperature` other than
   1.0 at the API ("temperature is controlled by reasoning_effort"), so configs
   using them must set `temperature: 1.0` — the example config does. Keep the
@@ -340,7 +397,9 @@ When making changes to the codebase:
    bot protection on the main site (403 for non-browser clients). The RSS
    feed at `https://newsfeed.zeit.de/index` is accessible and used instead.
    spiegel.de exposes only teasers to anonymous fetches. taz and WELT are read
-   via their RSS feeds.
+   via their RSS feeds. `fetch_webpage` only fetches public **https** URLs
+   (no plain http, no private/loopback addresses, on redirects too) — an
+   `http://` source in the config is refused at fetch time with a clear error.
 3. **Single run per invocation**: designed for the systemd timer; there is
    no built-in scheduler loop.
 4. **English/German briefs only**: `brief.language` is validated to `en`/`de`.
@@ -349,7 +408,8 @@ When making changes to the codebase:
    for the weather table, and no stray `<`/`>`/`&`. Telegram does not support
    `<table>` elements. If the model still emits markup Telegram rejects (400
    "can't parse entities"), the affected chunk is resent once as plain text
-   with tags stripped, so delivery never fails on formatting.
+   with only Telegram-supported tags stripped (legitimate angle-bracket text
+   like `a < b` survives), so delivery never fails on formatting.
 6. **EV data freshness**: the EU Data Act portal delivers a dataset roughly
    every 15 minutes and only while the vehicle is active (driving or
    charging); a parked car's SoC/range may be hours old. The one-time browser
@@ -369,7 +429,8 @@ When making changes to the codebase:
    so at the 05:00 run the "24h" window really covers since yesterday 00:00
    (~29h). A delayed run (systemd catch-up after downtime) or a manual second
    run repeats mails from the window, and mails from a failed run's window
-   are not re-briefed.
+   are not re-briefed. Ordering/"newest" uses the IMAP internal date, not
+   the sender-controlled `Date:` header.
 9. **Pets (SureFlap)**: the Sure Petcare cloud API is unofficial and
    reverse-engineered — it may change or break without notice (a `position`
    outage in late 2024 was fixed by Sure Petcare, but there is no stability
@@ -390,7 +451,7 @@ When making changes to the codebase:
 ## Project Status
 
 **Current**: Feature-complete for the requested sources, tests green
-**Version**: 1.3.0
+**Version**: 1.4.0
 
 ---
 

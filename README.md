@@ -15,13 +15,20 @@ config with an `.example` file, logrus logging, a Makefile with
    reads the configured sources using the following tools:
    - **`fetch_webpage`** — downloads a web page or RSS feed (e.g. zeit.de,
      spiegel.de, taz, welt) and returns its readable text (headlines/article
-     teasers). RSS/XML feeds are detected automatically and rendered as a
-     simple headline list.
+     teasers, one heading/body per line). RSS/XML feeds are detected
+     automatically and rendered as a simple headline list. Only **public
+     https URLs** are fetched (no plain http, no private/loopback addresses,
+     on every redirect hop too) — the URL comes from the LLM, so this bounds
+     what a prompt-injected page can make the agent probe.
    - **`get_new_emails`** — fetches mails from your Posteo mailbox over IMAP
      (TLS) that arrived within the configured `since_hours` window (default
      24h, matching the daily schedule; IMAP `SINCE` matches by calendar date
      only, so at the 05:00 run this covers everything since yesterday 00:00).
-     The mailbox is opened read-only (no `\Seen` flags are set). The tool is
+     The mailbox is opened read-only (no `\Seen` flags are set). "Newest" is
+     decided by the IMAP **internal (receive) date**, not the sender-controlled
+     `Date:` header. Snippets come from the first `text/plain` MIME part
+     (HTML-only mails fall back to their `text/html` part with tags stripped).
+     The tool is
      **stateless** — no state file: if more mails arrive than `max_messages`,
      only the newest are briefed, and a delayed or repeated run may report
      mails from the window again.
@@ -106,7 +113,7 @@ comments. The important ones:
 | `sources.sma` | inverter host (empty = discover), password (default `0000`), serial, interface, timeout |
 | `sources.weather` | Open-Meteo: `latitude`, `longitude`, `timezone`, `days` (default 7) |
 | `sources.ev` | VW group EV via the EU Data Act portal: `brand` (default `Volkswagen`), `user`, `password`, optional `vin`, timeout |
-| `sources.pets` | Cats via the SureFlap cat flap (Sure Petcare cloud API): `email`, `password` (your Sure Petcare account) |
+| `sources.pets` | Cats via the SureFlap cat flap (Sure Petcare cloud API): `email`, `password` (your Sure Petcare account), `timezone` (default `Europe/Berlin`) |
 | `sources.tv` | TV news: `window_start`/`window_end` (default `21:15`/`21:30`), `timezone` (default `Europe/Berlin`), timeout |
 | `telegram.token` / `telegram.chat_id` | Bot token from @BotFather; chat id via `getUpdates` |
 
@@ -147,7 +154,10 @@ Assistant, ...) is needed.
   `GridPowerExport` (inverters) or `ActivePowerPlus`/`ActivePowerMinus`
   (energy meters), `ActiveEnergyPlusTodayKWh` (yield today),
   `PvEnergyTotalKWh`, `BatteryEnergyChargeKWh`/`BatteryEnergyDischargeKWh`,
-  `GridEnergyImportKWh`/`GridEnergyExportKWh`.
+  `GridEnergyImportKWh`/`GridEnergyExportKWh`. The raw watt-second counters
+  (`ActiveEnergyPlus`/`ActiveEnergyMinus`) are only interpreted as grid
+  energy on **energy meters** — on a plain inverter the same counter is the
+  PV yield and must not be reported as grid import.
 
 Note: ennexOS devices (Tripower X, Sunny Boy Smart Energy) speak a different
 protocol and are not covered.
@@ -198,6 +208,7 @@ sources:
     enabled: true
     email: "you@example.com"       # your Sure Petcare account email
     password: "YOUR_SUREPETCARE_PASSWORD"
+    timezone: "Europe/Berlin"      # IANA zone for the rendered times (default Europe/Berlin)
 ```
 
 The location is tracked by the flap: every passage through it updates the
@@ -223,9 +234,10 @@ sources:
 
 The tool returns per day: weather condition (WMO code mapped to text),
 min/max temperature, precipitation amount and probability, and sunshine
-duration in hours. The brief renders this as a compact 7-day table inside
-a `<pre>` monospace block, one line per day, with a weather emoji
-(☀️ 🌤️ ⛅ ☁️ 🌧️ 🌦️ ❄️ ⛈️ 🌫️).
+duration in hours. Values the API reports as `null` (unavailable) are omitted
+from the output instead of being shown as 0. The brief renders this as a
+compact 7-day table inside a `<pre>` monospace block, one line per day, with
+a weather emoji (☀️ 🌤️ ⛅ ☁️ 🌧️ 🌦️ ❄️ ⛈️ 🌫️).
 
 ### TV news (heute-journal / tagesthemen)
 
@@ -271,7 +283,9 @@ different program and is not reported as heute journal.
 The `fetch_webpage` tool automatically detects RSS feeds (by the presence
 of `<item>` elements) and Atom feeds (by `<entry>` elements) and extracts
 the headlines as a simple bullet list.
-This is the recommended way to read news sites that block scrapers:
+This is the recommended way to read news sites that block scrapers.
+Note the fetch policy: only public **https** URLs are fetched (plain http
+and private/loopback addresses are refused, including on redirects).
 
 | Site | Main page | RSS feed (use this) |
 | --- | --- | --- |
@@ -367,5 +381,8 @@ network.
 - **zeit.de returns 403** — the main site uses JavaScript bot protection
   (Centinel Analytica). Use the RSS feed at `https://newsfeed.zeit.de/index`
   instead (the default in the example config).
+- **`fetch_webpage` refuses a URL** — only public https URLs are fetched;
+  plain `http://` sources and private/loopback addresses are rejected.
+  Point `sources.web` at the site's https page or feed URL.
 - **Paywalled news** — spiegel.de only exposes teasers to anonymous fetches;
   the brief summarizes what is publicly visible.

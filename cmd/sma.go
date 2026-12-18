@@ -141,17 +141,23 @@ func (c *SMASpeedwireClient) connect() (*sunny.Device, error) {
 	}
 
 	// No host configured: discover devices on the LAN and pick by serial
-	// (or the first one found).
+	// (or the first one found). Every discovered device registers a receiver
+	// on the shared connection, so all non-matching devices must be closed.
 	c.logger.Info("SMA Speedwire: no host configured, discovering devices on the LAN")
 	devices := conn.SimpleDiscoverDevices(c.password)
+	var matched *sunny.Device
 	for _, dev := range devices {
-		if c.serial == 0 || dev.SerialNumber() == c.serial {
-			c.device = dev
-			return dev, nil
+		if matched == nil && (c.serial == 0 || dev.SerialNumber() == c.serial) {
+			matched = dev
+			continue
 		}
 		dev.Close()
 	}
-	return nil, fmt.Errorf("SMA Speedwire: no device found (discovered %d device(s), none matching serial %d)", len(devices), c.serial)
+	if matched == nil {
+		return nil, fmt.Errorf("SMA Speedwire: no device found (discovered %d device(s), none matching serial %d)", len(devices), c.serial)
+	}
+	c.device = matched
+	return matched, nil
 }
 
 // smaStatusFromValues distills the sunny value map into an SMAStatus. It is a
@@ -223,23 +229,32 @@ func smaStatusFromValues(serial uint32, isMeter bool, values map[sunny.ValueID]a
 	st.TotalYieldKWh, st.HasYield = firstValue(values, sunny.PvEnergyTotalKWh, sunny.ActiveEnergyPlusKWh)
 
 	// Grid energy counters.
-	st.GridImportKWh, st.GridExportKWh = gridEnergyKWh(values)
+	st.GridImportKWh, st.GridExportKWh = gridEnergyKWh(values, isMeter)
 
 	return st
 }
 
 // gridEnergyKWh extracts the grid import/export counters in kWh. Inverters
-// provide kWh aliases directly; energy meters report raw watt-seconds.
-func gridEnergyKWh(values map[sunny.ValueID]any) (importKWh, exportKWh float64) {
+// provide kWh aliases directly (GridEnergyImportKWh/GridEnergyExportKWh, from
+// hybrid metering); energy meters report raw watt-seconds (ActiveEnergyPlus/
+// ActiveEnergyMinus, ÷ 3600000 = kWh). The raw-counter fallback is only
+// valid for energy meters: on a plain inverter ActiveEnergyPlus is the PV
+// yield counter (already used as TotalYieldKWh above), not grid import —
+// using it there would report PV production as "grid imported".
+func gridEnergyKWh(values map[sunny.ValueID]any, isMeter bool) (importKWh, exportKWh float64) {
 	if v, ok := valueOr(values, sunny.GridEnergyImportKWh); ok {
 		importKWh = v
-	} else if v, ok := values[sunny.ActiveEnergyPlus]; ok {
-		importKWh = asFloat(v) / 3600000
+	} else if isMeter {
+		if v, ok := values[sunny.ActiveEnergyPlus]; ok {
+			importKWh = asFloat(v) / 3600000
+		}
 	}
 	if v, ok := valueOr(values, sunny.GridEnergyExportKWh); ok {
 		exportKWh = v
-	} else if v, ok := values[sunny.ActiveEnergyMinus]; ok {
-		exportKWh = asFloat(v) / 3600000
+	} else if isMeter {
+		if v, ok := values[sunny.ActiveEnergyMinus]; ok {
+			exportKWh = asFloat(v) / 3600000
+		}
 	}
 	return importKWh, exportKWh
 }

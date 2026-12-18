@@ -126,7 +126,8 @@ func TestSMAStatusPvInverterWithoutBattery(t *testing.T) {
 		sunny.DeviceName:               "Sunny Tripower 10.0",
 		sunny.ActivePowerPlus:          5000.0, // AC power (energy meter style register on PV inverters)
 		sunny.ActiveEnergyPlusTodayKWh: 21.4,
-		sunny.ActiveEnergyPlusKWh:      45000.0, // total yield (0x2601 counter)
+		sunny.ActiveEnergyPlusKWh:      45000.0,        // total yield (0x2601 counter)
+		sunny.ActiveEnergyPlus:         162000000000.0, // raw Ws form of the same counter (the library emits both)
 		sunny.GridEnergyExportKWh:      44000.0,
 	}
 
@@ -149,6 +150,15 @@ func TestSMAStatusPvInverterWithoutBattery(t *testing.T) {
 	}
 	if !st.HasDailyYield || st.DailyYieldKWh != 21.4 {
 		t.Errorf("daily yield: got %v", st.DailyYieldKWh)
+	}
+	// The raw ActiveEnergyPlus counter is the PV yield counter on a plain
+	// inverter — it must not be misreported as grid import (the raw-counter
+	// fallback is only valid for energy meters).
+	if st.GridImportKWh != 0 {
+		t.Errorf("GridImportKWh: got %v, want 0 (ActiveEnergyPlus is PV yield here, not grid import)", st.GridImportKWh)
+	}
+	if st.GridExportKWh != 44000 {
+		t.Errorf("GridExportKWh: got %v, want 44000 (kWh alias)", st.GridExportKWh)
 	}
 }
 

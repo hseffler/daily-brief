@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -230,5 +231,146 @@ func TestFetchWebpageRejectsJSON(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "json") {
 		t.Errorf("error should mention the JSON content type: %v", err)
+	}
+}
+
+func TestFetchWebpageRejectsJSONCaseInsensitive(t *testing.T) {
+	// Content-Type is case-insensitive; "Application/JSON" must be rejected
+	// too, not parsed as HTML garbage.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "Application/JSON; Charset=UTF-8")
+		w.Write([]byte(`{"headlines": ["a"]}`))
+	}))
+	defer srv.Close()
+
+	_, err := fetchWebpage(context.Background(), srv.Client(), srv.URL, 8000, testLogger())
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "json") {
+		t.Errorf("expected a JSON content-type error, got %v", err)
+	}
+}
+
+func TestFetchWebpageKeepsArticleLineStructure(t *testing.T) {
+	// Each article contributes a heading line and a body line; the heading
+	// must not be duplicated inside the body text.
+	html := `<html><head><title>T</title></head><body>
+	<article><h2>Headline One</h2><p>Teaser text one.</p></article>
+	<article><h2>Headline Two</h2><p>Teaser text two.</p></article>
+	</body></html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(html))
+	}))
+	defer srv.Close()
+
+	out, err := fetchWebpage(context.Background(), srv.Client(), srv.URL, 8000, testLogger())
+	if err != nil {
+		t.Fatalf("fetchWebpage: %v", err)
+	}
+	if !strings.Contains(out, "Headline One\nTeaser text one.") {
+		t.Errorf("expected heading and body on separate lines:\n%s", out)
+	}
+	if strings.Count(out, "Headline One") != 1 {
+		t.Errorf("heading should appear exactly once (not duplicated in the body):\n%s", out)
+	}
+	if !strings.Contains(out, "Headline Two\nTeaser text two.") {
+		t.Errorf("expected the second article structured the same way:\n%s", out)
+	}
+}
+
+func TestFetchWebpageKeepsArticleNestedHeader(t *testing.T) {
+	// A <header> inside an <article> carries the headline and must not be
+	// removed as boilerplate; only the site-level header is dropped.
+	html := `<html><head><title>T</title></head><body>
+	<header>site header junk</header>
+	<article><header><h2>Nested Headline</h2></header><p>Teaser text.</p></article>
+	</body></html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(html))
+	}))
+	defer srv.Close()
+
+	out, err := fetchWebpage(context.Background(), srv.Client(), srv.URL, 8000, testLogger())
+	if err != nil {
+		t.Fatalf("fetchWebpage: %v", err)
+	}
+	if !strings.Contains(out, "Nested Headline") {
+		t.Errorf("article-nested header headline was removed:\n%s", out)
+	}
+	if strings.Contains(out, "site header junk") {
+		t.Errorf("site-level header should still be removed:\n%s", out)
+	}
+}
+
+func TestWebFetchToolURLPolicy(t *testing.T) {
+	// The URL comes from the LLM: plain http and private/loopback targets
+	// must be refused before any network I/O happens.
+	tool := newWebFetchTool(1000, 5, testLogger())
+	cases := []struct {
+		name string
+		url  string
+		want string
+	}{
+		{"plain http", "http://example.com/", "https"},
+		{"loopback literal", "https://127.0.0.1/", "private or loopback"},
+		{"private literal", "https://192.168.1.50/", "private or loopback"},
+		{"localhost resolves private", "https://localhost/", "private or loopback"},
+		{"missing host", "https:///path", "missing host"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tool.Run(context.Background(), []byte(`{"url":"`+tc.url+`"}`))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestWebFetchClientRedirectPolicy(t *testing.T) {
+	// Every redirect hop is re-validated: plain http and private targets are
+	// refused, public https passes, and the chain is capped at 10 hops.
+	client := newWebFetchHTTPClient(5)
+	mkReq := func(rawurl string) *http.Request {
+		u, err := url.Parse(rawurl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &http.Request{URL: u}
+	}
+	via1 := []*http.Request{{}}
+
+	if err := client.CheckRedirect(mkReq("http://93.184.216.34/"), via1); err == nil {
+		t.Error("expected refusal of a plain-http redirect target")
+	}
+	if err := client.CheckRedirect(mkReq("https://127.0.0.1/"), via1); err == nil {
+		t.Error("expected refusal of a private-IP redirect target")
+	}
+	if err := client.CheckRedirect(mkReq("https://169.254.169.254/"), via1); err == nil {
+		t.Error("expected refusal of a link-local (metadata) redirect target")
+	}
+	// A public https IP literal passes (no dial happens inside CheckRedirect).
+	if err := client.CheckRedirect(mkReq("https://93.184.216.34/"), via1); err != nil {
+		t.Errorf("expected a public https redirect to pass, got %v", err)
+	}
+	if err := client.CheckRedirect(mkReq("https://93.184.216.34/"), make([]*http.Request, 10)); err == nil {
+		t.Error("expected the 10-redirect cap to stop the chain")
+	}
+}
+
+func TestPublicOnlyDialContextRefusesPrivateTargets(t *testing.T) {
+	// The dial-time enforcement (anti DNS-rebinding): private, loopback,
+	// link-local, CGNAT and IPv6-loopback targets are refused without
+	// dialing. All of these resolve locally, so no network is needed.
+	for _, addr := range []string{
+		"127.0.0.1:80",
+		"localhost:80",
+		"[::1]:80",
+		"192.168.1.50:9522",
+		"169.254.169.254:80",
+		"100.64.0.1:80",
+		"[fd00::1]:80",
+	} {
+		if _, err := publicOnlyDialContext(context.Background(), "tcp", addr); err == nil {
+			t.Errorf("expected refusal for %s", addr)
+		}
 	}
 }

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -32,13 +34,21 @@ type webFetchArgs struct {
 }
 
 // newWebFetchTool creates the fetch_webpage tool: it downloads a web page and
-// returns its readable text (headlines/article teasers), truncated.
+// returns its readable text (headlines/article teasers), truncated. Only
+// public https URLs are fetched (no plain http, no private/loopback addresses)
+// — the URL comes from the LLM, so a prompt-injected page must not be able to
+// make the tool probe the local network. The IP policy is enforced at dial
+// time (publicOnlyDialContext), so a DNS answer cannot change between the
+// check and the connection (rebinding); validateWebFetchURL additionally
+// refuses bad URLs early with a clear error. Tests call fetchWebpage
+// directly, below the policy.
 func newWebFetchTool(maxChars, timeoutSeconds int, logger *logrus.Logger) Tool {
-	client := &http.Client{Timeout: time.Duration(timeoutSeconds) * time.Second}
+	client := newWebFetchHTTPClient(timeoutSeconds)
 	return Tool{
 		Name: "fetch_webpage",
 		Description: "Fetch a web page and return its readable text content (headlines and article teasers), " +
-			"truncated to a manageable length. Use this to read news sites and extract the most important headlines.",
+			"truncated to a manageable length. Use this to read news sites and extract the most important headlines. " +
+			"Only public https URLs can be fetched (no plain http, no local/private addresses).",
 		Parameters: json.RawMessage(`{
 			"type": "object",
 			"properties": {
@@ -54,9 +64,127 @@ func newWebFetchTool(maxChars, timeoutSeconds int, logger *logrus.Logger) Tool {
 			if a.URL == "" {
 				return "", errors.New("url is required")
 			}
+			if err := validateWebFetchURL(ctx, a.URL); err != nil {
+				return "", err
+			}
 			return fetchWebpage(ctx, client, a.URL, maxChars, logger)
 		},
 	}
+}
+
+// newWebFetchHTTPClient builds the tool's HTTP client: https-only redirects
+// (every hop re-validated) and a dialer that only connects to public IPs.
+func newWebFetchHTTPClient(timeoutSeconds int) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = publicOnlyDialContext
+	return &http.Client{
+		Timeout:   time.Duration(timeoutSeconds) * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			// Every redirect hop must satisfy the same URL policy.
+			return validateWebFetchURL(req.Context(), req.URL.String())
+		},
+	}
+}
+
+// publicOnlyDialContext resolves the target and dials only public addresses:
+// private/loopback/link-local/non-public IPs are skipped, and when none
+// remain the dial fails. Because the checked IP is the IP dialed, a DNS
+// answer cannot change between check and connect (rebinding). Hosts with
+// mixed public+private records dial their public addresses only.
+func publicOnlyDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	var dialErr error
+	dialed := false
+	for _, a := range ips {
+		if isPrivateIP(a.IP) {
+			continue
+		}
+		dialed = true
+		var d net.Dialer
+		conn, err := d.DialContext(ctx, network, net.JoinHostPort(a.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		dialErr = err
+	}
+	if dialed {
+		return nil, dialErr
+	}
+	return nil, fmt.Errorf("refusing to dial %s: no public address (all resolved IPs are private or non-public)", addr)
+}
+
+// validateWebFetchURL enforces the fetch policy for LLM-supplied URLs: https
+// only, and no private/loopback addresses (IP literal or via DNS). This gives
+// early, clear errors; the authoritative IP check happens at dial time in
+// publicOnlyDialContext.
+func validateWebFetchURL(ctx context.Context, rawurl string) error {
+	u, err := url.Parse(rawurl)
+	if err != nil {
+		return fmt.Errorf("invalid url %q: %w", rawurl, err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("url %q: only https URLs can be fetched", rawurl)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("url %q: missing host", rawurl)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isPrivateIP(ip) {
+			return fmt.Errorf("url %q: refusing to fetch a private or loopback address", rawurl)
+		}
+		return nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return fmt.Errorf("url %q: cannot resolve host: %w", rawurl, err)
+	}
+	for _, a := range ips {
+		if isPrivateIP(a.IP) {
+			return fmt.Errorf("url %q: host resolves to a private or loopback address", rawurl)
+		}
+	}
+	return nil
+}
+
+// nonPublicCIDRs are additional non-public ranges the stdlib helpers do not
+// cover: CGNAT (RFC 6598), benchmarking (RFC 2544), reserved (240/4) and
+// "this network" (0/8).
+var nonPublicCIDRs = func() []*net.IPNet {
+	var out []*net.IPNet
+	for _, c := range []string{"100.64.0.0/10", "198.18.0.0/15", "240.0.0.0/4", "0.0.0.0/8"} {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			panic(err) // constant, validated at init
+		}
+		out = append(out, n)
+	}
+	return out
+}()
+
+// isPrivateIP reports whether ip is not a public routable address.
+func isPrivateIP(ip net.IP) bool {
+	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return true
+	}
+	for _, n := range nonPublicCIDRs {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // fetchWebpage downloads rawurl and returns "URL/Title/text" with the page's
@@ -83,8 +211,9 @@ func fetchWebpage(ctx context.Context, client *http.Client, rawurl string, maxCh
 	}
 
 	// A JSON endpoint is not a web page or feed; parsing it as HTML would
-	// return garbage text instead of a useful error.
-	if ct := resp.Header.Get("Content-Type"); strings.Contains(ct, "json") {
+	// return garbage text instead of a useful error. Content-Type is
+	// case-insensitive (RFC 2045), so compare lowercased.
+	if ct := resp.Header.Get("Content-Type"); strings.Contains(strings.ToLower(ct), "json") {
 		return "", fmt.Errorf("fetching %s returned %s, not a web page or RSS/Atom feed — point the web source at the site's HTML page or its feed URL", rawurl, ct)
 	}
 
@@ -122,7 +251,10 @@ func fetchWebpage(ctx context.Context, client *http.Client, rawurl string, maxCh
 // <item> elements) and Atom feeds (detected by <entry> elements) are
 // rendered as a simple headline list.
 func extractReadableText(doc *goquery.Document) string {
-	doc.Find("script, style, noscript, template, svg, nav, footer, aside, form, button, iframe, header").Remove()
+	doc.Find("script, style, noscript, template, svg, nav, footer, aside, form, button, iframe").Remove()
+	// Only the site-level header is boilerplate; a <header> inside an
+	// <article> commonly carries the article's headline and must stay.
+	doc.Find("body > header").Remove()
 
 	// RSS feed: each <item> becomes one headline line.
 	// Atom feed: each <entry> becomes one headline line.
@@ -149,9 +281,13 @@ func extractReadableText(doc *goquery.Document) string {
 			if i >= webFetchMaxArticles {
 				return false
 			}
-			if heading := collapseSpace(s.Find("h1, h2, h3").First().Text()); heading != "" {
+			// The heading gets its own line; remove it from the article
+			// before taking the body text so it is not duplicated.
+			headingSel := s.Find("h1, h2, h3").First()
+			if heading := collapseSpace(headingSel.Text()); heading != "" {
 				sb.WriteString(heading + "\n")
 			}
+			headingSel.Remove()
 			if body := collapseSpace(s.Text()); body != "" {
 				sb.WriteString(body + "\n\n")
 			}
@@ -164,7 +300,9 @@ func extractReadableText(doc *goquery.Document) string {
 		}
 		sb.WriteString(collapseSpace(main.Text()))
 	}
-	return collapseSpace(sb.String())
+	// Keep the line structure (one heading/body per line); only the inner
+	// whitespace of each line was already collapsed above.
+	return strings.TrimSpace(sb.String())
 }
 
 // collapseSpace reduces all runs of whitespace (including newlines) to single

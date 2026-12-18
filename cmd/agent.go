@@ -103,21 +103,40 @@ func (a *Agent) Run(ctx context.Context) (string, error) {
 		// Execute all requested tool calls. Calls with different names are
 		// independent and run concurrently; calls with the same name run
 		// sequentially, because a tool may keep per-call state that is not
-		// safe for concurrent use.
+		// safe for concurrent use. The per-name semaphore and the final wait
+		// are cancellation-aware (a tool that ignores its context must not
+		// stall the run past the deadline), and a panicking tool becomes
+		// error text for the model instead of crashing the process.
 		results := make([]string, len(choice.Message.ToolCalls))
-		var nameMu sync.Map // map[string]*sync.Mutex
+		var nameSem sync.Map // map[string]chan struct{} (capacity 1)
 		var wg sync.WaitGroup
 		for i, tc := range choice.Message.ToolCalls {
 			wg.Add(1)
 			go func(i int, tc ToolCall) {
 				defer wg.Done()
-				mu, _ := nameMu.LoadOrStore(tc.Function.Name, new(sync.Mutex))
-				mu.(*sync.Mutex).Lock()
-				results[i] = a.executeTool(ctx, tc)
-				mu.(*sync.Mutex).Unlock()
+				defer func() {
+					if r := recover(); r != nil {
+						results[i] = fmt.Sprintf("Error: tool %q panicked: %v", tc.Function.Name, r)
+					}
+				}()
+				sem, _ := nameSem.LoadOrStore(tc.Function.Name, make(chan struct{}, 1))
+				sel := sem.(chan struct{})
+				select {
+				case sel <- struct{}{}:
+					defer func() { <-sel }()
+					results[i] = a.executeTool(ctx, tc)
+				case <-ctx.Done():
+					results[i] = fmt.Sprintf("Error: tool %q call cancelled: %v", tc.Function.Name, ctx.Err())
+				}
 			}(i, tc)
 		}
-		wg.Wait()
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 
 		for i, tc := range choice.Message.ToolCalls {
 			messages = append(messages, ChatMessage{

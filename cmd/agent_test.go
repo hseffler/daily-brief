@@ -310,3 +310,96 @@ func TestAgentSerializesSameNameToolCalls(t *testing.T) {
 		t.Errorf("different-name calls should run in parallel: elapsed %v", elapsed)
 	}
 }
+
+func TestAgentToolPanicBecomesErrorText(t *testing.T) {
+	// A panicking tool must not crash the process: the panic becomes error
+	// text in the tool result so the model can react.
+	panicky := Tool{
+		Name:        "panicky",
+		Description: "panicky",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
+		Run:         func(ctx context.Context, args json.RawMessage) (string, error) { panic("boom") },
+	}
+	llm := &fakeChatClient{responses: []ChatResponse{
+		{Choices: []ChatChoice{{Message: toolCallMsg("1", "panicky", "{}")}}},
+		finalMsg("recovered"),
+	}}
+	agent := NewAgent(llm, "model", 0.3, []Tool{panicky}, "sys", "user", 5, testLogger())
+
+	out, err := agent.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out != "recovered" {
+		t.Errorf("got %q, want recovered", out)
+	}
+	var toolMsgs []ChatMessage
+	for _, m := range llm.lastReq.Messages {
+		if m.Role == "tool" {
+			toolMsgs = append(toolMsgs, m)
+		}
+	}
+	if len(toolMsgs) != 1 || !strings.Contains(string(toolMsgs[0].Content), "panicked") {
+		t.Errorf("expected panic error text in the tool result, got %+v", toolMsgs)
+	}
+}
+
+func TestAgentRunHonorsContextCancellation(t *testing.T) {
+	// A tool that respects its context must let Run return promptly on
+	// cancellation.
+	blocking := Tool{
+		Name:        "blocking",
+		Description: "blocking",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
+		Run: func(ctx context.Context, args json.RawMessage) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		},
+	}
+	llm := &fakeChatClient{responses: []ChatResponse{
+		{Choices: []ChatChoice{{Message: toolCallMsg("1", "blocking", "{}")}}},
+	}}
+	agent := NewAgent(llm, "model", 0.3, []Tool{blocking}, "sys", "user", 5, testLogger())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+
+	start := time.Now()
+	_, err := agent.Run(ctx)
+	if err == nil {
+		t.Fatal("expected a cancellation error")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("Run did not return promptly on cancellation: %v", elapsed)
+	}
+}
+
+func TestAgentRunCancellationDoesNotWaitForContextIgnoringTools(t *testing.T) {
+	// Even a tool that ignores its context must not stall Run past
+	// cancellation (the wait for tool goroutines is cancellation-aware).
+	ignoring := Tool{
+		Name:        "ignoring",
+		Description: "ignoring",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
+		Run: func(ctx context.Context, args json.RawMessage) (string, error) {
+			time.Sleep(500 * time.Millisecond)
+			return "late", nil
+		},
+	}
+	llm := &fakeChatClient{responses: []ChatResponse{
+		{Choices: []ChatChoice{{Message: toolCallMsg("1", "ignoring", "{}")}}},
+	}}
+	agent := NewAgent(llm, "model", 0.3, []Tool{ignoring}, "sys", "user", 5, testLogger())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+
+	start := time.Now()
+	_, err := agent.Run(ctx)
+	if err == nil {
+		t.Fatal("expected a cancellation error")
+	}
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Errorf("Run waited for the context-ignoring tool: %v", elapsed)
+	}
+}

@@ -42,6 +42,9 @@ type vwFakeWorld struct {
 	consentPending   atomic.Bool // password step lands on a signin-service page
 	identifier404    atomic.Bool // metadata endpoint answers 404
 	noDatasets       atomic.Bool // dataset list answers 404
+	emptyDatasets    atomic.Bool // dataset list answers a bare empty array
+	noVehicles       atomic.Bool // vehicle list answers a bare empty array
+	brokenIDK        atomic.Bool // credentials page lacks identifierUrl/postAction
 	expireOnce       atomic.Bool // data endpoints answer 401 once (session expired)
 	wrapVehicles     atomic.Bool // answer the vehicle list wrapped in {"vehicles": ...}
 
@@ -135,16 +138,22 @@ func (w *vwFakeWorld) identityHandler() http.Handler {
 			http.Error(rw, err.Error(), http.StatusBadRequest)
 			return
 		}
+		rw.Header().Set("Content-Type", "text/html")
+		if w.brokenIDK.Load() {
+			// A credentials page whose IDK block lacks identifierUrl/postAction.
+			fmt.Fprint(rw, `<html><head><script>window._IDK = {"templateModel":{"hmac":"h","relayState":"r","error":""},"csrf_token":"c"};</script></head><body></body></html>`)
+			return
+		}
 		errMsg := ""
 		if r.Form.Get("email") != testVWUser {
 			errMsg = "Unknown user"
 		}
-		rw.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(rw, vwTestCredentialsPage(errMsg))
 	})
 
 	// Password/authenticate step: success starts the redirect chain back to
-	// the portal; wrong passwords re-render the login page (200, no redirect).
+	// the portal; wrong passwords re-render the credentials page with an
+	// embedded error (200, no redirect) — like the real identity service.
 	mux.HandleFunc("POST "+vwTestAuthForm, func(rw http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
 			http.Error(rw, err.Error(), http.StatusBadRequest)
@@ -152,7 +161,7 @@ func (w *vwFakeWorld) identityHandler() http.Handler {
 		}
 		if r.Form.Get("password") != testVWPassword {
 			rw.Header().Set("Content-Type", "text/html")
-			fmt.Fprint(rw, `<html><body>login failed</body></html>`)
+			fmt.Fprint(rw, vwTestCredentialsPage("Wrong user or password"))
 			return
 		}
 		switch {
@@ -197,11 +206,15 @@ func (w *vwFakeWorld) portalHandler() http.Handler {
 		if !w.sessionOK(rw, r) {
 			return
 		}
+		rw.Header().Set("Content-Type", "application/json")
+		if w.noVehicles.Load() {
+			json.NewEncoder(rw).Encode([]vwVehicle{})
+			return
+		}
 		vehicles := []vwVehicle{
 			{VIN: testVWVIN, NickName: "ID.3", ModelName: "ID.3 Pro"},
 			{VIN: testVWGolfVIN, NickName: "e-Golf", ModelName: "e-Golf"},
 		}
-		rw.Header().Set("Content-Type", "application/json")
 		if w.wrapVehicles.Load() {
 			json.NewEncoder(rw).Encode(map[string]any{"vehicles": vehicles})
 			return
@@ -231,6 +244,10 @@ func (w *vwFakeWorld) portalHandler() http.Handler {
 			return
 		}
 		rw.Header().Set("Content-Type", "application/json")
+		if w.emptyDatasets.Load() {
+			json.NewEncoder(rw).Encode([]vwDataset{})
+			return
+		}
 		json.NewEncoder(rw).Encode(w.datasetList)
 	})
 
@@ -363,8 +380,47 @@ func TestVWStatusBadPassword(t *testing.T) {
 		t.Fatalf("newVWPortalClient: %v", err)
 	}
 	_, err = c.Status(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "login did not complete") {
-		t.Errorf("expected login failure, got %v", err)
+	// The identity service re-renders the credentials page with an embedded
+	// error on a wrong password; that error must be surfaced, not misreported
+	// as a missing browser consent / vehicle linking.
+	if err == nil || !strings.Contains(err.Error(), "Wrong user or password") {
+		t.Errorf("expected the credentials error, got %v", err)
+	}
+	if err != nil && strings.Contains(err.Error(), "consent") {
+		t.Errorf("bad password must not be reported as a consent problem: %v", err)
+	}
+}
+
+func TestVWStatusBrokenCredentialsPage(t *testing.T) {
+	// A credentials page whose IDK block lacks identifierUrl/postAction must
+	// fail with a clear layout-change error, not a corrupted request URL.
+	w := newVWFakeWorld(t)
+	w.brokenIDK.Store(true)
+	_, err := w.newClient(t, "").Status(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "layout may have changed") {
+		t.Errorf("expected a layout-change error, got %v", err)
+	}
+}
+
+func TestVWStatusNoVehicles(t *testing.T) {
+	// A bare empty array answer must produce the friendly "no vehicles"
+	// message, not a JSON unmarshal type error.
+	w := newVWFakeWorld(t)
+	w.noVehicles.Store(true)
+	_, err := w.newClient(t, "").Status(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "no vehicles are linked") {
+		t.Errorf("expected the no-vehicles message, got %v", err)
+	}
+}
+
+func TestVWStatusEmptyDatasetList(t *testing.T) {
+	// A bare empty array dataset list must produce the friendly
+	// "no datasets yet" message, not a JSON unmarshal type error.
+	w := newVWFakeWorld(t)
+	w.emptyDatasets.Store(true)
+	_, err := w.newClient(t, "").Status(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "no vehicle datasets") {
+		t.Errorf("expected the no-datasets message, got %v", err)
 	}
 }
 

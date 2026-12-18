@@ -424,7 +424,12 @@ func (c *vwPortalClient) login(ctx context.Context) error {
 
 	// Password/authenticate step — the client follows the redirect chain back
 	// to the portal, which sets the session cookie.
-	uri = strings.ReplaceAll(uri, params.TemplateModel.IdentifierUrl, params.TemplateModel.PostAction)
+	identifierURL := params.TemplateModel.IdentifierUrl
+	postAction := params.TemplateModel.PostAction
+	if identifierURL == "" || postAction == "" || !strings.Contains(uri, identifierURL) {
+		return errors.New("VW login: credentials page is missing identifierUrl/postAction (portal layout may have changed)")
+	}
+	uri = strings.ReplaceAll(uri, identifierURL, postAction)
 	resp, err = c.do(ctx, &client, http.MethodPost, uri, url.Values{
 		"_csrf":      {params.CsrfToken},
 		"relayState": {params.TemplateModel.RelayState},
@@ -436,6 +441,15 @@ func (c *vwPortalClient) login(ctx context.Context) error {
 		return err
 	}
 	defer resp.Body.Close()
+
+	// A wrong password re-renders the credentials page with HTTP 200 (no
+	// redirect); surface the embedded error instead of misreporting it as a
+	// missing browser consent below.
+	if resp.StatusCode == http.StatusOK {
+		if pwParams, perr := vwParseCredentialsPage(resp.Body); perr == nil && pwParams.TemplateModel.Error != "" {
+			return fmt.Errorf("VW login failed: %s", pwParams.TemplateModel.Error)
+		}
+	}
 
 	final, err := vwLoginLocation(resp)
 	if err != nil {
@@ -579,7 +593,7 @@ func (c *vwPortalClient) vehicles(ctx context.Context) ([]vwVehicle, error) {
 
 	// The response is either a bare array or wrapped in {"vehicles": [...]}.
 	var arr []vwVehicle
-	if err := json.Unmarshal(b, &arr); err == nil && len(arr) > 0 {
+	if err := json.Unmarshal(b, &arr); err == nil {
 		return arr, nil
 	}
 
@@ -629,7 +643,7 @@ func (c *vwPortalClient) datasets(ctx context.Context, vin, identifier string) (
 
 	// The response is either a bare array or wrapped in {"files": [...]}.
 	var arr []vwDataset
-	if err := json.Unmarshal(b, &arr); err == nil && len(arr) > 0 {
+	if err := json.Unmarshal(b, &arr); err == nil {
 		return arr, nil
 	}
 
@@ -957,9 +971,10 @@ type vwCredentialParams struct {
 	CsrfToken string `json:"csrf_token"`
 }
 
-// vwParseCredentialsPage reads and parses a credentials page.
+// vwParseCredentialsPage reads and parses a credentials page (bounded — every
+// other body read in this file is capped too).
 func vwParseCredentialsPage(r io.Reader) (vwCredentialParams, error) {
-	b, err := io.ReadAll(r)
+	b, err := io.ReadAll(io.LimitReader(r, 8<<20))
 	if err != nil {
 		return vwCredentialParams{}, err
 	}

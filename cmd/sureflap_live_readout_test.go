@@ -48,7 +48,11 @@ func TestLivePetsReadout(t *testing.T) {
 		fmt.Printf("  %s: location=%d since=%s\n", pet.Name, pet.Location, pet.Since.Format(time.RFC3339))
 	}
 
-	out, err := newPetsTool(client, testLogger()).Run(ctx, json.RawMessage(`{}`))
+	petsTool, err := newPetsTool(client, p.Timezone, testLogger())
+	if err != nil {
+		t.Fatalf("newPetsTool: %v", err)
+	}
+	out, err := petsTool.Run(ctx, json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatalf("get_pet_status: %v", err)
 	}

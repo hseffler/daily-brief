@@ -12,8 +12,16 @@ import (
 
 // newPetsTool creates the get_pet_status tool: it reads the user's cats'
 // inside/outside location from their SureFlap cat flap via the Sure Petcare
-// cloud API (see sureflap.go).
-func newPetsTool(fetcher petFetcher, logger *logrus.Logger) Tool {
+// cloud API (see sureflap.go). Times render in the given IANA timezone (the
+// host may run UTC, so time.Local is not used).
+func newPetsTool(fetcher petFetcher, timezone string, logger *logrus.Logger) (Tool, error) {
+	if timezone == "" {
+		timezone = defaultTVTimezone
+	}
+	loc, err := time.LoadLocation(timezone)
+	if err != nil {
+		return Tool{}, fmt.Errorf("sources.pets: unknown timezone %q: %w", timezone, err)
+	}
 	return Tool{
 		Name: "get_pet_status",
 		Description: "Read the user's cats from their SureFlap cat flap (Sure Petcare cloud API): for each pet, whether it is currently inside or outside, and since when the location last changed. " +
@@ -24,9 +32,9 @@ func newPetsTool(fetcher petFetcher, logger *logrus.Logger) Tool {
 			if err != nil {
 				return "", err
 			}
-			return formatPetStatus(pets, time.Now(), time.Local), nil
+			return formatPetStatus(pets, time.Now(), loc), nil
 		},
-	}
+	}, nil
 }
 
 // formatPetStatus renders the pets' locations as compact text for the agent.

@@ -58,15 +58,17 @@ func weatherCondition(code int) string {
 	return fmt.Sprintf("unknown (code %d)", code)
 }
 
-// weatherDay is one forecast day.
+// weatherDay is one forecast day. Nil fields mean the API did not return a
+// value for that day (Open-Meteo returns JSON null for unavailable values) —
+// they are omitted from the output instead of being shown as 0.
 type weatherDay struct {
 	Date          time.Time
 	Condition     string
-	TempMinC      float64
-	TempMaxC      float64
-	PrecipMM      float64
-	PrecipProbMax int     // percent; -1 when the API did not return it
-	SunshineHours float64 // -1 when the API did not return it
+	TempMinC      *float64
+	TempMaxC      *float64
+	PrecipMM      *float64
+	PrecipProbMax *int     // percent
+	SunshineHours *float64 // hours
 }
 
 // weatherClient fetches the Open-Meteo daily forecast.
@@ -107,15 +109,17 @@ func newWeatherClient(latitude, longitude float64, timezone string, days, timeou
 }
 
 // openMeteoResponse is the subset of the Open-Meteo response used here.
+// Value slices use pointers because Open-Meteo returns JSON null for
+// unavailable values, which must stay distinguishable from a real 0.
 type openMeteoResponse struct {
 	Daily struct {
-		Time                        []string  `json:"time"`
-		WeatherCode                 []int     `json:"weather_code"`
-		Temperature2mMax            []float64 `json:"temperature_2m_max"`
-		Temperature2mMin            []float64 `json:"temperature_2m_min"`
-		PrecipitationSum            []float64 `json:"precipitation_sum"`
-		PrecipitationProbabilityMax []int     `json:"precipitation_probability_max"`
-		SunshineDuration            []float64 `json:"sunshine_duration"` // seconds
+		Time                        []string   `json:"time"`
+		WeatherCode                 []*int     `json:"weather_code"`
+		Temperature2mMax            []*float64 `json:"temperature_2m_max"`
+		Temperature2mMin            []*float64 `json:"temperature_2m_min"`
+		PrecipitationSum            []*float64 `json:"precipitation_sum"`
+		PrecipitationProbabilityMax []*int     `json:"precipitation_probability_max"`
+		SunshineDuration            []*float64 `json:"sunshine_duration"` // seconds
 	} `json:"daily"`
 }
 
@@ -169,24 +173,29 @@ func (c *weatherClient) fetchForecast(ctx context.Context) ([]weatherDay, error)
 			c.logger.WithError(err).Warnf("skipping malformed forecast date %q", dateStr)
 			continue
 		}
-		day := weatherDay{Date: date, PrecipProbMax: -1, SunshineHours: -1}
-		if i < len(d.WeatherCode) {
-			day.Condition = weatherCondition(d.WeatherCode[i])
+		day := weatherDay{Date: date}
+		if i < len(d.WeatherCode) && d.WeatherCode[i] != nil {
+			day.Condition = weatherCondition(*d.WeatherCode[i])
 		}
-		if i < len(d.Temperature2mMax) {
-			day.TempMaxC = d.Temperature2mMax[i]
+		if i < len(d.Temperature2mMax) && d.Temperature2mMax[i] != nil {
+			v := *d.Temperature2mMax[i]
+			day.TempMaxC = &v
 		}
-		if i < len(d.Temperature2mMin) {
-			day.TempMinC = d.Temperature2mMin[i]
+		if i < len(d.Temperature2mMin) && d.Temperature2mMin[i] != nil {
+			v := *d.Temperature2mMin[i]
+			day.TempMinC = &v
 		}
-		if i < len(d.PrecipitationSum) {
-			day.PrecipMM = d.PrecipitationSum[i]
+		if i < len(d.PrecipitationSum) && d.PrecipitationSum[i] != nil {
+			v := *d.PrecipitationSum[i]
+			day.PrecipMM = &v
 		}
-		if i < len(d.PrecipitationProbabilityMax) {
-			day.PrecipProbMax = d.PrecipitationProbabilityMax[i]
+		if i < len(d.PrecipitationProbabilityMax) && d.PrecipitationProbabilityMax[i] != nil {
+			v := *d.PrecipitationProbabilityMax[i]
+			day.PrecipProbMax = &v
 		}
-		if i < len(d.SunshineDuration) {
-			day.SunshineHours = d.SunshineDuration[i] / 3600.0
+		if i < len(d.SunshineDuration) && d.SunshineDuration[i] != nil {
+			v := *d.SunshineDuration[i] / 3600.0
+			day.SunshineHours = &v
 		}
 		days = append(days, day)
 	}
@@ -209,16 +218,27 @@ func formatWeatherForecast(days []weatherDay, latitude, longitude float64, timez
 	}
 	sb.WriteString("):\n")
 	for _, d := range days {
-		fmt.Fprintf(&sb, "- %s %s: %s, %.0f to %.0f °C",
-			d.Date.Format("Mon"), d.Date.Format("2006-01-02"), d.Condition, d.TempMinC, d.TempMaxC)
-		fmt.Fprintf(&sb, ", precipitation %.1f mm", d.PrecipMM)
-		if d.PrecipProbMax >= 0 {
-			fmt.Fprintf(&sb, " (max %d %%)", d.PrecipProbMax)
+		var parts []string
+		if d.Condition != "" {
+			parts = append(parts, d.Condition)
 		}
-		if d.SunshineHours >= 0 {
-			fmt.Fprintf(&sb, ", sunshine %.1f h", d.SunshineHours)
+		if d.TempMinC != nil && d.TempMaxC != nil {
+			parts = append(parts, fmt.Sprintf("%.0f to %.0f °C", *d.TempMinC, *d.TempMaxC))
 		}
-		sb.WriteString("\n")
+		if d.PrecipMM != nil {
+			p := fmt.Sprintf("precipitation %.1f mm", *d.PrecipMM)
+			if d.PrecipProbMax != nil {
+				p += fmt.Sprintf(" (max %d %%)", *d.PrecipProbMax)
+			}
+			parts = append(parts, p)
+		} else if d.PrecipProbMax != nil {
+			parts = append(parts, fmt.Sprintf("precipitation probability up to %d %%", *d.PrecipProbMax))
+		}
+		if d.SunshineHours != nil {
+			parts = append(parts, fmt.Sprintf("sunshine %.1f h", *d.SunshineHours))
+		}
+		fmt.Fprintf(&sb, "- %s %s: %s\n",
+			d.Date.Format("Mon"), d.Date.Format("2006-01-02"), strings.Join(parts, ", "))
 	}
 	return sb.String()
 }

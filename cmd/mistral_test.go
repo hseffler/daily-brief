@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -287,5 +290,95 @@ func TestMistralChatParsesArrayContent(t *testing.T) {
 	}
 	if got := string(resp.Choices[0].Message.Content); got != "Your brief follows." {
 		t.Errorf("content: got %q, want %q", got, "Your brief follows.")
+	}
+}
+
+func TestMistralChatRetryAfterHTTPDate(t *testing.T) {
+	// Retry-After can be an HTTP date (RFC 9110), not only integer seconds;
+	// the server-advised delay must be honored. backoffBase is tiny, so a
+	// broken date parse would retry after ~1ms instead. HTTP dates have
+	// 1-second granularity, so the date is set 2s out: after truncation it
+	// is still 1-2s in the future.
+	var mu sync.Mutex
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		n := requests
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Retry-After", time.Now().Add(2*time.Second).UTC().Format(http.TimeFormat))
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"message":"rate limited"}`))
+			return
+		}
+		w.Write([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+	}))
+	defer srv.Close()
+
+	client := NewMistralClient("k", srv.URL, srv.Client(), testLogger())
+	client.backoffBase = time.Millisecond
+
+	start := time.Now()
+	resp, err := client.Chat(context.Background(), ChatRequest{Model: "m", Messages: []ChatMessage{{Role: "user", Content: Content("hi")}}})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Chat should succeed after the rate limit: %v", err)
+	}
+	if got := string(resp.Choices[0].Message.Content); got != "ok" {
+		t.Errorf("content: got %q, want ok", got)
+	}
+	if elapsed < 900*time.Millisecond {
+		t.Errorf("the HTTP-date Retry-After was not honored (elapsed %v, want >= ~1s)", elapsed)
+	}
+}
+
+func TestMistralChatDoesNotRetryTLSCertErrors(t *testing.T) {
+	// A TLS certificate validation failure is permanent: exactly one
+	// attempt, no retries with backoff.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	// Silence the expected handshake-failure log of the test server.
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+
+	// The default transport does not trust the test server's certificate.
+	var roundTrips int
+	counting := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		roundTrips++
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	client := NewMistralClient("k", srv.URL, &http.Client{Transport: counting}, testLogger())
+	client.backoffBase = time.Millisecond
+
+	_, err := client.Chat(context.Background(), ChatRequest{Model: "m", Messages: []ChatMessage{{Role: "user", Content: Content("hi")}}})
+	if err == nil {
+		t.Fatal("expected a TLS certificate error")
+	}
+	if roundTrips != 1 {
+		t.Errorf("expected exactly 1 attempt (cert errors are permanent), got %d", roundTrips)
+	}
+}
+
+func TestMistralChatDoesNotRetryWhenContextCancelled(t *testing.T) {
+	// A cancelled caller context must not be retried: exactly one attempt.
+	var roundTrips int32
+	client := NewMistralClient("k", "http://127.0.0.1", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		atomic.AddInt32(&roundTrips, 1)
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}, testLogger())
+	client.backoffBase = time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+
+	_, err := client.Chat(ctx, ChatRequest{Model: "m", Messages: []ChatMessage{{Role: "user", Content: Content("hi")}}})
+	if err == nil {
+		t.Fatal("expected a cancellation error")
+	}
+	if n := atomic.LoadInt32(&roundTrips); n != 1 {
+		t.Errorf("expected exactly 1 attempt after cancellation, got %d", n)
 	}
 }

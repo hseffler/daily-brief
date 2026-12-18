@@ -195,17 +195,63 @@ func TestWeatherSunshineConversion(t *testing.T) {
 }
 
 func ExampleformatWeatherForecast() {
+	tempMin, tempMax, precip := 11.2, 21.4, 0.0
+	prob := 10
+	sun := 5.2
 	days := []weatherDay{{
 		Date:          time.Date(2025, 5, 14, 0, 0, 0, 0, time.UTC),
 		Condition:     "mainly clear",
-		TempMinC:      11.2,
-		TempMaxC:      21.4,
-		PrecipMM:      0,
-		PrecipProbMax: 10,
-		SunshineHours: 5.2,
+		TempMinC:      &tempMin,
+		TempMaxC:      &tempMax,
+		PrecipMM:      &precip,
+		PrecipProbMax: &prob,
+		SunshineHours: &sun,
 	}}
 	fmt.Print(formatWeatherForecast(days, 52.52, 13.405, "Europe/Berlin"))
 	// Output:
 	// Weather forecast for the coming 1 day(s) (52.5200, 13.4050, timezone Europe/Berlin):
 	// - Wed 2025-05-14: mainly clear, 11 to 21 °C, precipitation 0.0 mm (max 10 %), sunshine 5.2 h
+}
+
+func TestWeatherNullValuesAreOmitted(t *testing.T) {
+	// Open-Meteo returns JSON null for unavailable values; those must be
+	// omitted from the output, not shown as 0 — while a real 0 is still
+	// shown (null and 0 must stay distinguishable).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"daily":{
+			"time":["2025-05-14","2025-05-15"],
+			"weather_code":[3,null],
+			"temperature_2m_max":[15.0,null],
+			"temperature_2m_min":[8.0,null],
+			"precipitation_sum":[0.5,null],
+			"precipitation_probability_max":[null,0],
+			"sunshine_duration":[null,0]
+		}}`))
+	}))
+	defer srv.Close()
+
+	client := newWeatherClient(52.52, 13.405, "", 7, 5, srv.URL, testLogger())
+	out, err := newWeatherTool(client, testLogger()).Run(context.Background(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected header + 2 day lines, got %d:\n%s", len(lines), out)
+	}
+	// Day 1: nulls omitted — no probability, no sunshine.
+	if !strings.Contains(lines[1], "overcast, 8 to 15 °C, precipitation 0.5 mm") {
+		t.Errorf("day 1 line unexpected:\n%s", lines[1])
+	}
+	if strings.Contains(lines[1], "%") || strings.Contains(lines[1], "sunshine") {
+		t.Errorf("day 1 must omit the null probability/sunshine:\n%s", lines[1])
+	}
+	// Day 2: real zeros are still shown; missing temps are not "0 to 0 °C".
+	if !strings.Contains(lines[2], "sunshine 0.0 h") {
+		t.Errorf("day 2 must show the real 0 sunshine:\n%s", lines[2])
+	}
+	if strings.Contains(out, "0 to 0 °C") {
+		t.Errorf("null temperatures must not render as 0 to 0 °C:\n%s", out)
+	}
 }

@@ -447,3 +447,52 @@ sources:
 		t.Fatalf("pets as the only source should validate: %v", err)
 	}
 }
+
+func TestReadConfigZeroCoordinates(t *testing.T) {
+	// (0,0) is a valid coordinate (Gulf of Guinea) and must not be rejected
+	// as "unset" — latitude/longitude are pointers for exactly this reason.
+	path := writeTempConfig(t, `
+mistral: {api_key: "k"}
+telegram: {token: "t", chat_id: "c"}
+sources:
+  weather: {enabled: true, latitude: 0.0, longitude: 0.0}
+`)
+	cfg, err := readConfig(path)
+	if err != nil {
+		t.Fatalf("(0,0) coordinates should validate: %v", err)
+	}
+	if cfg.Sources.Weather.Latitude == nil || *cfg.Sources.Weather.Latitude != 0 {
+		t.Errorf("latitude: got %v, want explicit 0", cfg.Sources.Weather.Latitude)
+	}
+	if cfg.Sources.Weather.Longitude == nil || *cfg.Sources.Weather.Longitude != 0 {
+		t.Errorf("longitude: got %v, want explicit 0", cfg.Sources.Weather.Longitude)
+	}
+}
+
+func TestReadConfigPetsTimezone(t *testing.T) {
+	// Unset timezone defaults to Europe/Berlin (same as the TV source).
+	path := writeTempConfig(t, `
+mistral: {api_key: "k"}
+telegram: {token: "t", chat_id: "c"}
+sources:
+  pets: {enabled: true, email: "you@example.com", password: "p"}
+`)
+	cfg, err := readConfig(path)
+	if err != nil {
+		t.Fatalf("readConfig: %v", err)
+	}
+	if cfg.Sources.Pets.Timezone != "Europe/Berlin" {
+		t.Errorf("default pets timezone: got %q, want Europe/Berlin", cfg.Sources.Pets.Timezone)
+	}
+
+	// An unknown timezone is rejected at config load.
+	path2 := writeTempConfig(t, `
+mistral: {api_key: "k"}
+telegram: {token: "t", chat_id: "c"}
+sources:
+  pets: {enabled: true, email: "you@example.com", password: "p", timezone: "Mars/Olympus"}
+`)
+	if _, err := readConfig(path2); err == nil || !strings.Contains(err.Error(), "timezone") {
+		t.Errorf("expected an unknown-timezone error, got %v", err)
+	}
+}

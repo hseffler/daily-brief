@@ -60,13 +60,13 @@ type Config struct {
 			TimeoutSeconds int    `yaml:"timeout_seconds"`
 		} `yaml:"sma"`
 		Weather struct {
-			Enabled        bool    `yaml:"enabled"`
-			Latitude       float64 `yaml:"latitude"`
-			Longitude      float64 `yaml:"longitude"`
-			Timezone       string  `yaml:"timezone"`
-			Days           int     `yaml:"days"`
-			URL            string  `yaml:"url"`
-			TimeoutSeconds int     `yaml:"timeout_seconds"`
+			Enabled        bool     `yaml:"enabled"`
+			Latitude       *float64 `yaml:"latitude"`  // pointer: (0,0) is a valid coordinate, unset is not
+			Longitude      *float64 `yaml:"longitude"` // pointer: see Latitude
+			Timezone       string   `yaml:"timezone"`
+			Days           int      `yaml:"days"`
+			URL            string   `yaml:"url"`
+			TimeoutSeconds int      `yaml:"timeout_seconds"`
 		} `yaml:"weather"`
 		EV struct {
 			Enabled        bool   `yaml:"enabled"`
@@ -92,6 +92,7 @@ type Config struct {
 			Enabled  bool   `yaml:"enabled"`
 			Email    string `yaml:"email"`
 			Password string `yaml:"password"`
+			Timezone string `yaml:"timezone"` // IANA name for the rendered times; default Europe/Berlin
 		} `yaml:"pets"`
 	} `yaml:"sources"`
 
@@ -175,6 +176,11 @@ func (c *Config) setDefaults() {
 	if c.Sources.TV.TimeoutSeconds == 0 {
 		c.Sources.TV.TimeoutSeconds = 15
 	}
+	if c.Sources.Pets.Timezone == "" {
+		// Same default as the TV source: the brief's times render in the
+		// user's locale even on a host running UTC.
+		c.Sources.Pets.Timezone = defaultTVTimezone
+	}
 	if c.WebFetch.MaxChars == 0 {
 		c.WebFetch.MaxChars = 8000
 	}
@@ -247,16 +253,19 @@ func (c *Config) validate() error {
 		if c.Sources.Pets.Email == "" || c.Sources.Pets.Password == "" {
 			return fmt.Errorf("sources.pets: email and password are required (your Sure Petcare account credentials)")
 		}
+		if _, err := time.LoadLocation(c.Sources.Pets.Timezone); err != nil {
+			return fmt.Errorf("sources.pets: unknown timezone %q", c.Sources.Pets.Timezone)
+		}
 	}
 	// sources.sma needs no required fields: with neither host nor serial the
 	// device is discovered on the LAN (a warning is logged at startup). The
 	// password length is validated when the client is constructed.
 	if c.Sources.Weather.Enabled {
-		if c.Sources.Weather.Latitude == 0 && c.Sources.Weather.Longitude == 0 {
+		if c.Sources.Weather.Latitude == nil || c.Sources.Weather.Longitude == nil {
 			return fmt.Errorf("sources.weather: latitude and longitude are required")
 		}
-		if c.Sources.Weather.Latitude < -90 || c.Sources.Weather.Latitude > 90 ||
-			c.Sources.Weather.Longitude < -180 || c.Sources.Weather.Longitude > 180 {
+		if *c.Sources.Weather.Latitude < -90 || *c.Sources.Weather.Latitude > 90 ||
+			*c.Sources.Weather.Longitude < -180 || *c.Sources.Weather.Longitude > 180 {
 			return fmt.Errorf("sources.weather: latitude/longitude out of range")
 		}
 		if c.Sources.Weather.Days < 1 {

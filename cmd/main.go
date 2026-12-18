@@ -98,12 +98,19 @@ func main() {
 	fmt.Printf("\n========== Daily Brief %s ==========\n\n%s\n\n", time.Now().Format("2006-01-02"), brief)
 
 	sender := NewTelegramSender(cfg.Telegram.Token, cfg.Telegram.ChatID, nil, logger)
-	if err := sender.Send(runCtx, brief); err != nil {
+	// Delivery gets a fresh deadline derived from the signal context: runCtx
+	// may be nearly expired after a long generation (the failure notice above
+	// gets a fresh context for the same reason).
+	deliverCtx, cancelDeliver := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancelDeliver()
+	if err := sender.Send(deliverCtx, brief); err != nil {
 		logger.Fatalf("Failed to deliver brief via Telegram: %v", err)
 	}
 }
 
-// overallRunTimeout bounds one whole run (gather + write + deliver).
+// overallRunTimeout bounds one whole run (gather + write). Delivery gets its
+// own fresh deadline derived from the signal context (see main), and the
+// systemd unit's TimeoutStartSec bounds the total.
 const overallRunTimeout = 15 * time.Minute
 
 // generateBrief wires the tools and the agent and returns the final brief.
@@ -145,9 +152,10 @@ func generateBrief(ctx context.Context, cfg *Config, logger *logrus.Logger) (str
 	}
 
 	if cfg.Sources.Weather.Enabled {
+		// validate() guarantees non-nil coordinates when weather is enabled.
 		weatherClient := newWeatherClient(
-			cfg.Sources.Weather.Latitude,
-			cfg.Sources.Weather.Longitude,
+			*cfg.Sources.Weather.Latitude,
+			*cfg.Sources.Weather.Longitude,
 			cfg.Sources.Weather.Timezone,
 			cfg.Sources.Weather.Days,
 			cfg.Sources.Weather.TimeoutSeconds,
@@ -194,7 +202,11 @@ func generateBrief(ctx context.Context, cfg *Config, logger *logrus.Logger) (str
 
 	if cfg.Sources.Pets.Enabled {
 		petsClient := newSureFlapClient(cfg.Sources.Pets.Email, cfg.Sources.Pets.Password)
-		tools = append(tools, newPetsTool(petsClient, logger))
+		petsTool, err := newPetsTool(petsClient, cfg.Sources.Pets.Timezone, logger)
+		if err != nil {
+			return "", err
+		}
+		tools = append(tools, petsTool)
 	}
 
 	now := time.Now()

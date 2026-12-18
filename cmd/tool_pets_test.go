@@ -27,7 +27,11 @@ func TestPetsToolRun(t *testing.T) {
 		{Name: "Garfield"},
 	}}
 
-	out, err := newPetsTool(fetcher, testLogger()).Run(context.Background(), json.RawMessage(`{}`))
+	tool, err := newPetsTool(fetcher, "Europe/Berlin", testLogger())
+	if err != nil {
+		t.Fatalf("newPetsTool: %v", err)
+	}
+	out, err := tool.Run(context.Background(), json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -46,9 +50,38 @@ func TestPetsToolRun(t *testing.T) {
 func TestPetsToolRunError(t *testing.T) {
 	fetcher := &fakePetFetcher{err: errors.New("Sure Petcare request failed: boom")}
 
-	_, err := newPetsTool(fetcher, testLogger()).Run(context.Background(), json.RawMessage(`{}`))
-	if err == nil {
+	tool, err := newPetsTool(fetcher, "Europe/Berlin", testLogger())
+	if err != nil {
+		t.Fatalf("newPetsTool: %v", err)
+	}
+	if _, err := tool.Run(context.Background(), json.RawMessage(`{}`)); err == nil {
 		t.Fatal("expected an error when the fetcher fails")
+	}
+}
+
+func TestPetsToolTimezone(t *testing.T) {
+	// Times render in the configured timezone, not the host's (which may be
+	// UTC under systemd). Tested via formatPetStatus with a fixed "now" so
+	// the assertion does not depend on the date the test runs.
+	loc, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 10, 17, 12, 0, 0, 0, loc)
+	since := time.Date(2026, 10, 17, 3, 30, 0, 0, time.UTC) // 05:30 in Berlin (CEST)
+	pets := []petStatus{{Name: "Minka", Location: petLocationInside, Since: since}}
+
+	if out := formatPetStatus(pets, now, loc); !strings.Contains(out, "(since 05:30)") {
+		t.Errorf("expected the since time in Europe/Berlin (05:30), got:\n%s", out)
+	}
+	if out := formatPetStatus(pets, now, time.UTC); !strings.Contains(out, "(since 03:30)") {
+		t.Errorf("expected the since time in UTC (03:30), got:\n%s", out)
+	}
+
+	// The tool constructor validates the configured timezone.
+	fetcher := &fakePetFetcher{}
+	if _, err := newPetsTool(fetcher, "Mars/Olympus", testLogger()); err == nil {
+		t.Error("expected an error for an unknown timezone")
 	}
 }
 

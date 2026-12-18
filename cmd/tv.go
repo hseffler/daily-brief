@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -299,6 +300,24 @@ type zdfBroadcastsResponse struct {
 	Broadcasts []zdfBroadcast `json:"http://zdf.de/rels/cmdm/broadcasts"`
 }
 
+// zdfBroadcastsKey is the top-level key of the ZDF EPG response (kept in sync
+// with the struct tag above).
+const zdfBroadcastsKey = "http://zdf.de/rels/cmdm/broadcasts"
+
+// requireJSONKey reports an error when the JSON object body lacks the given
+// top-level key — unknown/missing keys unmarshal silently to zero values, so
+// API schema drift would otherwise be misreported as "nothing scheduled".
+func requireJSONKey(body []byte, key string) error {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil {
+		return fmt.Errorf("not a JSON object: %w", err)
+	}
+	if _, ok := m[key]; !ok {
+		return fmt.Errorf("missing %q key (API schema may have changed)", key)
+	}
+	return nil
+}
+
 // getJSON fetches a URL and decodes the JSON response.
 func (c *tvClient) getJSON(ctx context.Context, rawURL string, headers map[string]string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -339,12 +358,19 @@ func (c *tvClient) fetchARDDay(ctx context.Context, day time.Time) ([]tvEntry, e
 	if err := json.Unmarshal(body, &prog); err != nil {
 		return nil, fmt.Errorf("failed to parse ARD program response: %w", err)
 	}
+	// Schema drift must surface as a source error, not as "not airing
+	// today": a renamed/missing key unmarshals silently to empty slices.
+	if err := requireJSONKey(body, "channels"); err != nil {
+		return nil, fmt.Errorf("ARD program response: %w", err)
+	}
 
 	var entries []tvEntry
+	foundDasErste := false
 	for _, channel := range prog.Channels {
 		if channel.ID != ardChannelDasErste {
 			continue
 		}
+		foundDasErste = true
 		for _, slot := range channel.TimeSlots {
 			start, err := parseScheduleTime(slot.BroadcastedOn, c.location)
 			if err != nil {
@@ -370,6 +396,9 @@ func (c *tvClient) fetchARDDay(ctx context.Context, day time.Time) ([]tvEntry, e
 			}
 			entries = append(entries, entry)
 		}
+	}
+	if !foundDasErste {
+		return nil, errors.New("ARD program response has no daserste channel (API schema may have changed)")
 	}
 	return entries, nil
 }
@@ -403,6 +432,9 @@ func (c *tvClient) fetchZDFDay(ctx context.Context, day time.Time) ([]tvEntry, e
 		var resp zdfBroadcastsResponse
 		if err := json.Unmarshal(body, &resp); err != nil {
 			return nil, fmt.Errorf("failed to parse ZDF program response: %w", err)
+		}
+		if err := requireJSONKey(body, zdfBroadcastsKey); err != nil {
+			return nil, fmt.Errorf("ZDF program response: %w", err)
 		}
 
 		for _, b := range resp.Broadcasts {

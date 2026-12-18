@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -222,7 +223,18 @@ func (c *MistralClient) Chat(ctx context.Context, req ChatRequest) (*ChatRespons
 
 		var apiErr *mistralAPIError
 		var netErr *url.Error
-		retryable := errors.As(err, &netErr) || (errors.As(err, &apiErr) && apiErr.retryable())
+		var retryable bool
+		switch {
+		case errors.As(err, &apiErr):
+			retryable = apiErr.retryable()
+		case errors.As(err, &netErr):
+			// Network-level failure: retry transient ones, but never when
+			// the caller's context is done (the select below returns
+			// ctx.Err()) or on permanent TLS certificate errors — retrying
+			// those never helps. A client-side timeout (ctx still alive)
+			// counts as transient and is retried.
+			retryable = ctx.Err() == nil && !isPermanentTLSError(err)
+		}
 		if !retryable {
 			return nil, err
 		}
@@ -243,6 +255,16 @@ func (c *MistralClient) Chat(ctx context.Context, req ChatRequest) (*ChatRespons
 		}
 	}
 	return nil, lastErr
+}
+
+// isPermanentTLSError reports whether err is a TLS certificate validation
+// failure (unknown authority, hostname mismatch, invalid certificate) —
+// retrying those never helps.
+func isPermanentTLSError(err error) bool {
+	var unknownAuth x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var certInvalid x509.CertificateInvalidError
+	return errors.As(err, &unknownAuth) || errors.As(err, &hostname) || errors.As(err, &certInvalid)
 }
 
 // chatOnce performs a single chat-completions call.
@@ -280,8 +302,13 @@ func (c *MistralClient) chatOnce(ctx context.Context, req ChatRequest) (*ChatRes
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		apiErr := &mistralAPIError{statusCode: resp.StatusCode, body: string(snippet)}
 		if ra := resp.Header.Get("Retry-After"); ra != "" {
+			// Retry-After can be integer seconds or an HTTP date (RFC 9110).
 			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
 				apiErr.retryAfter = time.Duration(secs) * time.Second
+			} else if t, err := http.ParseTime(ra); err == nil {
+				if d := time.Until(t); d > 0 {
+					apiErr.retryAfter = d
+				}
 			}
 		}
 		return nil, apiErr

@@ -567,3 +567,56 @@ func TestTVLateNewsDedupesIdenticalEditions(t *testing.T) {
 		t.Errorf("missing: got %v, want [heute journal (ZDF)]", missing)
 	}
 }
+
+func TestTVSchemaDriftIsSourceError(t *testing.T) {
+	// A renamed/missing response key unmarshals silently to empty slices;
+	// it must surface as a source error, not as "not airing today".
+	day := time.Date(2026, 10, 17, 0, 0, 0, 0, time.UTC)
+
+	t.Run("ARD missing channels key", func(t *testing.T) {
+		client := newTestTVClient(t,
+			func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"program":{}}`)) },
+			func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(cannedZDFBroadcasts)) },
+		)
+		_, missing, sourceErrs := client.lateNewsEditions(context.Background(), day.In(client.location))
+		if sourceErrs["ARD"] == nil {
+			t.Error("expected an ARD source error for the missing channels key")
+		}
+		for _, m := range missing {
+			if m == "tagesthemen (ARD)" {
+				t.Errorf("tagesthemen must not be reported missing when the ARD schema broke: %v", missing)
+			}
+		}
+	})
+
+	t.Run("ARD without daserste channel", func(t *testing.T) {
+		client := newTestTVClient(t,
+			func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte(`{"channels":[{"id":"wdr","timeSlots":[]}]}`))
+			},
+			func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(cannedZDFBroadcasts)) },
+		)
+		_, _, sourceErrs := client.lateNewsEditions(context.Background(), day.In(client.location))
+		if sourceErrs["ARD"] == nil {
+			t.Error("expected an ARD source error when daserste is absent")
+		}
+	})
+
+	t.Run("ZDF missing broadcasts key", func(t *testing.T) {
+		client := newTestTVClient(t,
+			func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(cannedARDProgram)) },
+			func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte(`{"http://zdf.de/rels/cmdm/other":[]}`))
+			},
+		)
+		_, missing, sourceErrs := client.lateNewsEditions(context.Background(), day.In(client.location))
+		if sourceErrs["ZDF"] == nil {
+			t.Error("expected a ZDF source error for the missing broadcasts key")
+		}
+		for _, m := range missing {
+			if m == "heute journal (ZDF)" {
+				t.Errorf("heute journal must not be reported missing when the ZDF schema broke: %v", missing)
+			}
+		}
+	})
+}

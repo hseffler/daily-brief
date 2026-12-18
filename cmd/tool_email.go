@@ -5,12 +5,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net"
 	"net/mail"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -33,6 +35,8 @@ type Email struct {
 	UID     uint32
 	From    string
 	Subject string
+	// Date is the mail's receive date (IMAP INTERNALDATE), falling back to
+	// the sender-controlled Date: header when the server did not report one.
 	Date    time.Time
 	Snippet string
 }
@@ -137,18 +141,21 @@ func (f *imapFetcher) fetchNew(ctx context.Context, since time.Time, max int) ([
 		uids = uids[len(uids)-max:]
 	}
 
-	// Phase 1: metadata (UID, envelope, size) for all matches.
+	// Phase 1: metadata (UID, envelope, internal date, size) for all matches.
 	seq := new(imap.SeqSet)
 	seq.AddNum(uids...)
-	metaItems := []imap.FetchItem{imap.FetchUid, imap.FetchEnvelope, imap.FetchRFC822Size}
+	metaItems := []imap.FetchItem{imap.FetchUid, imap.FetchEnvelope, imap.FetchInternalDate, imap.FetchRFC822Size}
 	msgs, err := uidFetchAll(c, seq, metaItems)
 	if err != nil {
 		return nil, fmt.Errorf("IMAP fetch (metadata) failed: %w", err)
 	}
 
 	// Phase 2: full bodies, but only for messages small enough that they
-	// cannot carry huge attachments.
-	bodies := map[uint32]string{}
+	// cannot carry huge attachments. Each body is reduced to its snippet as
+	// it arrives (small channel buffer for backpressure) and only the
+	// snippets are retained — accumulating the raw bodies of up to ~100
+	// mails would pin ~50 MB of MIME in memory for 500-character snippets.
+	snippets := map[uint32]string{}
 	var small []uint32
 	for _, m := range msgs {
 		if m.Size > 0 && m.Size <= emailMaxBodyBytes {
@@ -162,11 +169,10 @@ func (f *imapFetcher) fetchNew(ctx context.Context, since time.Time, max int) ([
 			BodyPartName: imap.BodyPartName{Specifier: imap.EntireSpecifier},
 			Peek:         true,
 		}
-		bodyMsgs, err := uidFetchAll(c, bodySeq, []imap.FetchItem{section.FetchItem()})
-		if err != nil {
-			return nil, fmt.Errorf("IMAP fetch (bodies) failed: %w", err)
-		}
-		for _, m := range bodyMsgs {
+		ch := make(chan *imap.Message, 4)
+		done := make(chan error, 1)
+		go func() { done <- c.UidFetch(bodySeq, []imap.FetchItem{section.FetchItem()}, ch) }()
+		for m := range ch {
 			lit := m.GetBody(section)
 			if lit == nil {
 				continue
@@ -176,7 +182,10 @@ func (f *imapFetcher) fetchNew(ctx context.Context, since time.Time, max int) ([
 				f.logger.WithError(err).Warn("failed to read mail body")
 				continue
 			}
-			bodies[m.Uid] = string(raw)
+			snippets[m.Uid] = emailSnippet(string(raw), emailSnippetChars)
+		}
+		if err := <-done; err != nil {
+			return nil, fmt.Errorf("IMAP fetch (bodies) failed: %w", err)
 		}
 	}
 
@@ -190,8 +199,14 @@ func (f *imapFetcher) fetchNew(ctx context.Context, since time.Time, max int) ([
 				e.From = addressString(m.Envelope.From[0])
 			}
 		}
-		if raw, ok := bodies[m.Uid]; ok {
-			e.Snippet = emailSnippet(raw, emailSnippetChars)
+		// The internal (receive) date decides what is "newest": the
+		// envelope Date: header is sender-controlled and frequently
+		// missing (a missing header must not sort a mail oldest).
+		if !m.InternalDate.IsZero() {
+			e.Date = m.InternalDate
+		}
+		if snip, ok := snippets[m.Uid]; ok {
+			e.Snippet = snip
 		}
 		emails = append(emails, e)
 	}
@@ -232,7 +247,8 @@ func addressString(a *imap.Address) string {
 }
 
 // emailSnippet extracts a short plain-text snippet from a raw RFC 822 message.
-// It prefers the first text/plain part of multipart messages and decodes
+// It prefers the first text/plain part of multipart messages, falls back to
+// the first text/html part (tags stripped) for HTML-only mails, and decodes
 // quoted-printable/base64 transfer encodings.
 func emailSnippet(raw string, maxChars int) string {
 	msg, err := mail.ReadMessage(strings.NewReader(raw))
@@ -244,25 +260,17 @@ func emailSnippet(raw string, maxChars int) string {
 		return s
 	}
 
-	body := msg.Body
-	if mediaType, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type")); err == nil {
-		if strings.HasPrefix(mediaType, "multipart/") {
-			mr := multipart.NewReader(msg.Body, params["boundary"])
-			for {
-				part, err := mr.NextPart()
-				if err != nil {
-					break
-				}
-				if strings.HasPrefix(part.Header.Get("Content-Type"), "text/plain") {
-					body = decodeCTE(part, part.Header.Get("Content-Transfer-Encoding"))
-					break
-				}
-			}
-		} else {
-			// Non-multipart message: the transfer encoding applies to the
-			// whole body.
-			body = decodeCTE(msg.Body, msg.Header.Get("Content-Transfer-Encoding"))
-		}
+	var body io.Reader
+	if mediaType, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type")); err == nil && strings.HasPrefix(mediaType, "multipart/") {
+		body = multipartSnippetBody(msg.Body, params["boundary"], maxChars)
+	} else {
+		// Non-multipart message (or an unparseable Content-Type header):
+		// the transfer encoding applies to the whole body.
+		body = decodeCTE(msg.Body, msg.Header.Get("Content-Transfer-Encoding"))
+	}
+	if body == nil {
+		// No textual part at all (e.g. a pure binary/attachment mail).
+		return ""
 	}
 
 	data, err := io.ReadAll(io.LimitReader(body, int64(maxChars*4)))
@@ -274,6 +282,51 @@ func emailSnippet(raw string, maxChars int) string {
 		return snippet + "…"
 	}
 	return snippet
+}
+
+// multipartSnippetBody returns a reader over the first text/plain part of a
+// multipart message, falling back to the first text/html part with tags
+// stripped (HTML-only newsletters are common). It returns nil when the
+// message has no textual part. Each part is decoded and read bounded, so a
+// huge HTML part cannot blow up memory.
+func multipartSnippetBody(r io.Reader, boundary string, maxChars int) io.Reader {
+	mr := multipart.NewReader(r, boundary)
+	var htmlBody string
+	for {
+		part, err := mr.NextPart()
+		if err != nil {
+			break
+		}
+		ct := part.Header.Get("Content-Type")
+		data, err := io.ReadAll(io.LimitReader(decodeCTE(part, part.Header.Get("Content-Transfer-Encoding")), int64(maxChars*4)))
+		if err != nil {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(ct, "text/plain"):
+			return strings.NewReader(string(data))
+		case strings.HasPrefix(ct, "text/html") && htmlBody == "":
+			htmlBody = string(data)
+		}
+	}
+	if htmlBody != "" {
+		return strings.NewReader(htmlToText(htmlBody))
+	}
+	return nil
+}
+
+var (
+	htmlScriptStylePattern = regexp.MustCompile(`(?s)<(script|style)[^>]*>.*?</(script|style)>`)
+	htmlTagStripPattern    = regexp.MustCompile(`<[^>]*>`)
+)
+
+// htmlToText reduces an HTML mail part to readable text: script/style
+// content and tags are removed, entities unescaped (whitespace is collapsed
+// by the caller).
+func htmlToText(s string) string {
+	s = htmlScriptStylePattern.ReplaceAllString(s, " ")
+	s = htmlTagStripPattern.ReplaceAllString(s, " ")
+	return html.UnescapeString(s)
 }
 
 // decodeCTE wraps r in the decoder matching the given Content-Transfer-

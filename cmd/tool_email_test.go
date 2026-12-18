@@ -179,3 +179,39 @@ func TestEmailSnippetTruncates(t *testing.T) {
 		t.Errorf("expected ellipsis suffix, got %q", got)
 	}
 }
+
+func TestEmailSnippetHTMLOnlyMultipart(t *testing.T) {
+	// An HTML-only newsletter (no text/plain part) must yield readable text,
+	// not the raw multipart MIME stream.
+	raw := "From: a@b.c\r\nSubject: s\r\nContent-Type: multipart/alternative; boundary=\"BOUND\"\r\n\r\n" +
+		"--BOUND\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+		"<html><body><p>Hello &amp; welcome</p><script>var x = 1;</script></body></html>\r\n" +
+		"--BOUND--\r\n"
+	got := emailSnippet(raw, 500)
+	if !strings.Contains(got, "Hello & welcome") {
+		t.Errorf("got %q, want the HTML part reduced to text", got)
+	}
+	if strings.Contains(got, "BOUND") || strings.Contains(got, "<p>") || strings.Contains(got, "var x") {
+		t.Errorf("snippet contains raw MIME/HTML/script content: %q", got)
+	}
+}
+
+func TestEmailSnippetNoTextualPart(t *testing.T) {
+	// A multipart mail with only a binary part has no snippet, not raw MIME.
+	raw := "From: a@b.c\r\nSubject: s\r\nContent-Type: multipart/mixed; boundary=\"BOUND\"\r\n\r\n" +
+		"--BOUND\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		"AAECAwQ=\r\n" +
+		"--BOUND--\r\n"
+	if got := emailSnippet(raw, 500); got != "" {
+		t.Errorf("got %q, want empty snippet", got)
+	}
+}
+
+func TestEmailSnippetMissingContentType(t *testing.T) {
+	// Without a parseable Content-Type header the transfer encoding must
+	// still be decoded (previously the raw base64 was returned).
+	raw := "From: a@b.c\r\nSubject: s\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8gbWlzc2luZyBjdA==\r\n"
+	if got := emailSnippet(raw, 500); got != "Hello missing ct" {
+		t.Errorf("got %q, want the decoded body", got)
+	}
+}

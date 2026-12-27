@@ -52,7 +52,7 @@ func TestLiveTVReadout(t *testing.T) {
 		}
 	}
 
-	out, err := newTVTool(client, testLogger()).Run(ctx, json.RawMessage(`{}`))
+	out, err := newTVTool(client, "en", testLogger()).Run(ctx, json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatalf("get_tv_news_schedule: %v", err)
 	}

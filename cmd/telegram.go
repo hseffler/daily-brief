@@ -33,6 +33,14 @@ const (
 	// legitimate tag (<pre>, </pre>, <b>, ...) is far shorter than this, and
 	// the worst-case chunk stays at maxLen+tagSlackUnits = 4090 < 4096.
 	tagSlackUnits = 90
+	// minPreBlockLines is the minimum number of text lines a <pre> block must
+	// have to keep its tags. Telegram clients render <pre> blocks with their
+	// own copy button, and on Android the copy controls reliably appear only
+	// for blocks of a few lines (the 7-line weather table always works; short
+	// 1-3 line blocks sometimes show no copy controls at all). Shorter blocks
+	// are sent as plain lines instead, which every client copies via the
+	// normal message menu.
+	minPreBlockLines = 4
 	// telegramMaxAttempts is the total number of send attempts per chunk for
 	// retryable failures (HTTP 429 and 5xx).
 	telegramMaxAttempts = 3
@@ -76,13 +84,17 @@ func NewTelegramSender(token, chatID string, httpClient *http.Client, logger *lo
 // telegramMaxMessageLen UTF-16 code units (Telegram counts the limit in UTF-16
 // units, so astral characters like emojis count double; chunking is
 // rune-safe so multi-byte characters are never split, prefers newline
-// boundaries, and never breaks inside an HTML tag). Chunks are sent with
-// parse_mode=HTML so the brief's <b> section headers render bold. If Telegram
-// rejects the markup (HTTP 400 "can't parse entities", e.g. because the model
-// emitted a stray <, > or &), the chunk is retried once as plain text with
-// all tags stripped, so delivery never fails on formatting.
+// boundaries, never breaks inside an HTML tag and never splits a
+// <pre>...</pre> block across two messages, so the monospace blocks stay
+// copy-pasteable from the app). Before chunking, <pre> blocks shorter than
+// minPreBlockLines lines are degraded to plain lines (short blocks can lose
+// their copy controls on Android). Chunks are sent with parse_mode=HTML so
+// the brief's <b> section headers render bold. If Telegram rejects the markup
+// (HTTP 400 "can't parse entities", e.g. because the model emitted a stray <,
+// > or &), the chunk is retried once as plain text with all tags stripped, so
+// delivery never fails on formatting.
 func (t *TelegramSender) Send(ctx context.Context, text string) error {
-	chunks := splitTelegram(text, telegramChunkLen)
+	chunks := splitTelegram(normalizePreBlocks(text), telegramChunkLen)
 	for i, chunk := range chunks {
 		err := t.sendChunk(ctx, chunk, "HTML")
 		if isEntityParseError(err) {
@@ -119,6 +131,144 @@ func utf16Len(s string) int {
 	return n
 }
 
+// preSpan describes one <pre>...</pre> block in the message, as rune indices
+// into the text being chunked.
+type preSpan struct {
+	open       int // '<' of the opening <pre...> tag
+	openEnd    int // just past '>' of the opening tag
+	closeStart int // '<' of the closing </pre...> tag; len(runes) when unclosed
+	close      int // just past '>' of the closing tag; len(runes) when unclosed
+	unit       int // first rune of the line directly above the block (== open when there is none); the block is kept together with that line, which is the section header in this brief's format
+}
+
+// scanTag parses the HTML tag starting at runes[i] (runes[i] must be '<').
+// It returns the index just past the tag's '>', the lower-cased tag name and
+// whether it is a closing tag. ok is false when no complete, bounded tag
+// starts at i, so a stray "<" in the text is never mistaken for a tag.
+func scanTag(runes []rune, i int) (end int, name string, closing bool, ok bool) {
+	if i < 0 || i+1 >= len(runes) || runes[i] != '<' {
+		return 0, "", false, false
+	}
+	j := i + 1
+	if runes[j] == '/' {
+		closing = true
+		j++
+		if j >= len(runes) {
+			return 0, "", false, false
+		}
+	}
+	nameStart := j
+	for j < len(runes) && j-nameStart < 16 && isTagNameChar(runes[j]) {
+		j++
+	}
+	if j == nameStart || j >= len(runes) {
+		return 0, "", false, false
+	}
+	switch runes[j] {
+	case '>', ' ', '\t':
+	default:
+		return 0, "", false, false // e.g. "<pre-x" is not a <pre> tag
+	}
+	name = strings.ToLower(string(runes[nameStart:j]))
+	for ; j < len(runes) && j-i <= tagSlackUnits; j++ {
+		switch runes[j] {
+		case '<':
+			return 0, "", false, false
+		case '>':
+			return j + 1, name, closing, true
+		}
+	}
+	return 0, "", false, false
+}
+
+// isTagNameChar reports whether r can appear in an HTML tag name.
+func isTagNameChar(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9'
+}
+
+// findPreSpans locates every <pre>...</pre> block in runes. An unclosed
+// <pre> runs to the end of the text; blocks do not nest (a <pre> inside a
+// block is treated as content).
+func findPreSpans(runes []rune) []preSpan {
+	var spans []preSpan
+	for i := 0; i < len(runes); i++ {
+		if runes[i] != '<' {
+			continue
+		}
+		end, name, closing, ok := scanTag(runes, i)
+		if !ok || closing || name != "pre" {
+			continue
+		}
+		sp := preSpan{open: i, openEnd: end, closeStart: len(runes), close: len(runes), unit: i}
+		for k := end; k < len(runes); k++ {
+			if runes[k] != '<' {
+				continue
+			}
+			e2, n2, c2, ok2 := scanTag(runes, k)
+			if ok2 && c2 && n2 == "pre" {
+				sp.closeStart = k
+				sp.close = e2
+				break
+			}
+		}
+		// Keep the block together with the line directly above it (the
+		// section header in this brief's format) when that line is non-empty.
+		if i > 0 && runes[i-1] == '\n' {
+			lineStart := i - 1
+			for lineStart > 0 && runes[lineStart-1] != '\n' {
+				lineStart--
+			}
+			if lineStart < i-1 {
+				sp.unit = lineStart
+			}
+		}
+		spans = append(spans, sp)
+		i = sp.close - 1
+	}
+	return spans
+}
+
+// spanContaining returns the pre span whose protected region (the header
+// line plus the block) strictly contains cut, or nil.
+func spanContaining(spans []preSpan, cut int) *preSpan {
+	for i := range spans {
+		if cut > spans[i].unit && cut < spans[i].close {
+			return &spans[i]
+		}
+	}
+	return nil
+}
+
+// adjustCutForPre keeps <pre> blocks in one piece: a cut that would land
+// inside a block (or the header line above it) is moved so the whole unit
+// travels to the next chunk — a block split across two Telegram messages
+// cannot be copied as one piece from the app. start is the first rune of the
+// current chunk, cut the preferred cut, hard the hard-limit cut and nlCut
+// the preferred newline cut (the position after the newline, -1 when there
+// is none). The returned cut is always > start so chunking progresses; a
+// block that alone fills a whole message is split as a last resort.
+func adjustCutForPre(spans []preSpan, start, cut, hard, nlCut int) int {
+	sp := spanContaining(spans, cut)
+	if sp == nil {
+		return cut
+	}
+	// Prefer the other candidate when it lies outside every block.
+	alt := hard
+	if cut == hard {
+		alt = nlCut
+	}
+	if alt > start && alt != cut && spanContaining(spans, alt) == nil {
+		return alt
+	}
+	if sp.unit > start {
+		return sp.unit
+	}
+	if sp.open > start && sp.open <= hard {
+		return sp.open
+	}
+	return cut // last resort: the block alone exceeds a whole message
+}
+
 // splitTelegram splits text into chunks of at most maxLen UTF-16 code units
 // (plus a small slack for HTML tags, see tagSlackUnits). It prefers to break
 // at a newline; if none is found in the first half of the window it breaks at
@@ -129,11 +279,18 @@ func utf16Len(s string) int {
 // past maxLen+tagSlackUnits, so even an unclosed tag cannot produce a chunk
 // exceeding Telegram's hard limit. No character is dropped at a boundary:
 // strings.Join(chunks, "") always reassembles the input.
+//
+// <pre>...</pre> blocks are kept in one piece: a cut that would land inside
+// a block is moved before the block, together with the line directly above
+// it (the section header), so a block never ends up split across two
+// messages. Only a block that alone exceeds a whole message is split, as a
+// last resort.
 func splitTelegram(text string, maxLen int) []string {
 	runes := []rune(text)
 	if utf16Len(text) <= maxLen {
 		return []string{text}
 	}
+	spans := findPreSpans(runes)
 
 	var chunks []string
 	start := 0       // first rune of the current chunk
@@ -161,33 +318,70 @@ func splitTelegram(text string, maxLen int) []string {
 		if units < maxLen || (inTag && units < maxLen+tagSlackUnits) {
 			continue
 		}
-		cut := i
-		newlineCut := false
+		hard := i
+		cut := hard
+		nlCut := -1
 		if lastNL > start && lastNLUnits >= maxLen/2 {
 			// Break after the newline so no character is lost: the chunks
 			// must reassemble the original message exactly.
 			cut = lastNL + 1
-			newlineCut = true
+			nlCut = lastNL + 1
 		}
+		// Keep <pre> blocks in one piece: a cut that would land inside a
+		// block is moved before it (with the header line above).
+		cut = adjustCutForPre(spans, start, cut, hard, nlCut)
 		chunks = append(chunks, string(runes[start:cut]))
 		start = cut
 		i = start
 		units = 0
 		lastNL = -1
-		if newlineCut {
-			// A newline is only recorded outside a tag, so the new start is
-			// never mid-tag: reset and let the rescan re-derive the state
-			// (a tag that opened after the newline is rediscovered).
+		if cut != hard {
+			// Newline and pre-block cuts land on clean boundaries (after a
+			// newline, at a line start or at a tag start), never mid-tag.
+			// Only a hard cut can start mid-tag (unclosed-tag slack
+			// overflow) and must carry inTag until the closing '>'.
 			inTag = false
 		}
-		// A hard cut at i carries inTag: the next chunk may start mid-tag
-		// (unclosed-tag slack overflow) and must keep treating the remnant
-		// as tag content until its closing '>'.
 	}
 	if start < len(runes) {
 		chunks = append(chunks, string(runes[start:]))
 	}
 	return chunks
+}
+
+// normalizePreBlocks strips the <pre>...</pre> tags of blocks with fewer
+// than minPreBlockLines text lines, keeping their content as plain lines.
+// Telegram clients render <pre> blocks with their own copy button, and on
+// Android the copy controls reliably show only for blocks of a few lines —
+// short blocks sometimes get no copy controls at all. Plain lines can be
+// copied via the normal message menu in every client, so short blocks are
+// degraded to plain text rather than risk an uncopyable block.
+func normalizePreBlocks(text string) string {
+	runes := []rune(text)
+	spans := findPreSpans(runes)
+	var sb strings.Builder
+	prev := 0
+	changed := false
+	for _, sp := range spans {
+		lines := 1
+		for _, r := range runes[sp.openEnd:sp.closeStart] {
+			if r == '\n' {
+				lines++
+			}
+		}
+		if lines >= minPreBlockLines {
+			continue
+		}
+		changed = true
+		sb.WriteString(string(runes[prev:sp.open]))
+		sb.WriteString(string(runes[sp.openEnd:sp.closeStart]))
+		prev = sp.close
+	}
+	if !changed {
+		return text
+	}
+	sb.WriteString(string(runes[prev:]))
+	return sb.String()
 }
 
 // isTagStart reports whether r can follow '<' in an HTML tag: a letter for

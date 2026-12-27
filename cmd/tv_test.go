@@ -503,12 +503,19 @@ func ExampleformatTVNewsSchedule() {
 		{Show: "heute journal", Channel: "ZDF", Start: at(21, 30), End: at(21, 45), InWindow: true},
 		{Show: "tagesthemen", Channel: "ARD (Das Erste)", Start: at(22, 15), End: at(22, 45)},
 	}
-	fmt.Print(formatTVNewsSchedule(day, editions, nil, nil, defaultTVWindowStart, defaultTVWindowEnd, loc))
+	fmt.Print(formatTVNewsSchedule(day, editions, nil, nil, defaultTVWindowStart, defaultTVWindowEnd, loc, "en"))
 	// Output:
 	// Late TV news for Sat 2026-10-17 (program of Das Erste and ZDF, times in Europe/Berlin):
 	// - ZDF heute journal: 21:30–21:45 — INSIDE the 21:15–21:30 window
 	// - ARD (Das Erste) tagesthemen: 22:15–22:45 — outside the 21:15–21:30 window
 	// Verdict: heute journal (ZDF) at 21:30 starts within the 21:15–21:30 window.
+	//
+	// Ready-made <pre> block for the TV news section — copy it into the brief verbatim, exactly as returned (tags and all lines included); do not reformat, shorten, translate or re-wrap it. It always has at least 5 lines so the Telegram app shows its copy controls:
+	// <pre>Late news · 2026-10-17 · Europe/Berlin
+	// 21:30–21:45 · ZDF · heute journal ⏰
+	// 22:15–22:45 · ARD · tagesthemen
+	// Window 21:15–21:30
+	// ⏰ = starts inside the window</pre>
 }
 
 func TestTVMatchLateNewsExcludesUpdate(t *testing.T) {

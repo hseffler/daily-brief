@@ -38,9 +38,8 @@ func TestDefaultSystemPromptRenders(t *testing.T) {
 		`"Cats": for each cat, whether it is inside (🏠) or outside (🌳), and since when the location last changed. One line per cat.`,
 		`"Weather": a compact 7-day forecast in a monospace table inside <pre>...</pre> tags`,
 		`"TV news": the coming day's late news editions from the get_tv_news_schedule tool`,
-		"ready to copy and paste, like the weather table",
-		"Mark an edition that starts within the configured window with a trailing ⏰",
-		"21:30–22:00 · ZDF · heute journal ⏰",
+		"copy that block into the brief VERBATIM",
+		"at least 5 lines",
 		"suggesting to re-watch heute (19:00) in the ZDF Mediathek",
 	} {
 		if !strings.Contains(sp, want) {

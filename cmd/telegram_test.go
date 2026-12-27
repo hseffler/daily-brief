@@ -526,3 +526,222 @@ func TestTelegramSend429OnFinalAttemptReturnsImmediately(t *testing.T) {
 		t.Errorf("final attempt slept pointlessly: elapsed %v", elapsed)
 	}
 }
+
+func TestSplitTelegramPreBlockMovesWhole(t *testing.T) {
+	const maxLen = 200
+	header := "📺 <b>TV news</b>\n"
+	block := "<pre>Late news · 2026-10-29 · Europe/Berlin\n" +
+		"21:30–22:00 · ZDF · heute journal ⏰\n" +
+		"23:30–00:15 · ARD · tagesthemen\n" +
+		"Window 21:15–21:30\n" +
+		"⏰ = starts inside the window</pre>"
+	// Filler sized so the block starts 10 units before the hard limit and
+	// therefore straddles it.
+	filler := strings.Repeat("a", maxLen-10-1-utf16Len(header))
+	text := filler + "\n" + header + block + "\n" + strings.Repeat("b", maxLen)
+
+	chunks := splitTelegram(text, maxLen)
+	if len(chunks) < 2 {
+		t.Fatalf("expected at least 2 chunks, got %d", len(chunks))
+	}
+	blockChunks := 0
+	for i, c := range chunks {
+		if utf16Len(c) > maxLen+tagSlackUnits {
+			t.Errorf("chunk %d too long: %d units", i, utf16Len(c))
+		}
+		if strings.Contains(c, block) {
+			blockChunks++
+			if !strings.Contains(c, "TV news") {
+				t.Errorf("chunk %d holds the block but not its header line", i)
+			}
+		}
+		if strings.Contains(c, "<pre>") != strings.Contains(c, "</pre>") {
+			t.Errorf("chunk %d has an unbalanced <pre> tag", i)
+		}
+	}
+	if blockChunks != 1 {
+		t.Errorf("block appears whole in %d chunks, want exactly 1", blockChunks)
+	}
+	// No content may be lost (boundary newlines are dropped by design).
+	if strings.Join(chunks, "") != text {
+		t.Error("chunks lost content")
+	}
+}
+
+func TestSplitTelegramPreBlocksNeverSplit(t *testing.T) {
+	weather := "<pre>☀️ Mon 09 · 8–17°C · 0.0mm · 5.2h sun\n" +
+		"🌧️ Tue 10 · 9–15°C · 2.3mm\n" +
+		"⛅ Wed 11 · 10–16°C · 0.5mm\n" +
+		"☁️ Thu 12 · 7–12°C · 1.0mm\n" +
+		"🌧️ Fri 13 · 8–14°C · 3.0mm\n" +
+		"⛅ Sat 14 · 9–15°C · 0.2mm\n" +
+		"☀️ Sun 15 · 10–18°C · 0.0mm · 6.1h sun</pre>"
+	tv := "<pre>Late news · 2026-10-29 · Europe/Berlin\n" +
+		"21:30–22:00 · ZDF · heute journal ⏰\n" +
+		"23:30–00:15 · ARD · tagesthemen\n" +
+		"Window 21:15–21:30\n" +
+		"⏰ = starts inside the window</pre>"
+	brief := "📰 <b>Top news</b>\n▪ story one\n▪ story two\n▪ story three\n\n" +
+		"🌤️ <b>Weather</b>\n" + weather + "\n\n" +
+		"📺 <b>TV news</b>\n" + tv + "\n\n" +
+		"🔮 <b>Outlook</b>\nA mild day with some sun.\n"
+
+	for maxLen := 60; maxLen <= 500; maxLen += 7 {
+		chunks := splitTelegram(brief, maxLen)
+		for i, c := range chunks {
+			if c == "" {
+				t.Errorf("maxLen=%d: empty chunk %d", maxLen, i)
+			}
+			if utf16Len(c) > maxLen+tagSlackUnits {
+				t.Errorf("maxLen=%d: chunk %d too long (%d units)", maxLen, i, utf16Len(c))
+			}
+		}
+		if strings.Join(chunks, "") != brief {
+			t.Fatalf("maxLen=%d: chunks do not reassemble the input", maxLen)
+		}
+		for _, block := range []string{weather, tv} {
+			whole := 0
+			for _, c := range chunks {
+				if strings.Contains(c, block) {
+					whole++
+				}
+			}
+			// A block that fits into one message must never be split.
+			if utf16Len(block) <= maxLen && whole != 1 {
+				t.Errorf("maxLen=%d: block (%d units) appears whole in %d chunks", maxLen, utf16Len(block), whole)
+			}
+		}
+		// When both blocks fit into one message, no chunk may carry an
+		// unbalanced <pre> tag.
+		if utf16Len(weather) <= maxLen && utf16Len(tv) <= maxLen {
+			for i, c := range chunks {
+				if strings.Count(c, "<pre>") != strings.Count(c, "</pre>") {
+					t.Errorf("maxLen=%d: chunk %d has unbalanced <pre> tags", maxLen, i)
+				}
+			}
+		}
+	}
+}
+
+func TestSplitTelegramHugePreBlockLastResort(t *testing.T) {
+	// A block far larger than one message cannot stay whole; it is split as
+	// a last resort — but chunking must still terminate, make progress and
+	// keep every chunk within the limit.
+	const maxLen = 100
+	text := "<pre>" + strings.Repeat("line one\nline two\n", 30) + "</pre>"
+	chunks := splitTelegram(text, maxLen)
+	if len(chunks) < 2 {
+		t.Fatalf("expected multiple chunks, got %d", len(chunks))
+	}
+	for i, c := range chunks {
+		if c == "" {
+			t.Errorf("empty chunk %d", i)
+		}
+		if utf16Len(c) > maxLen+tagSlackUnits {
+			t.Errorf("chunk %d too long: %d units", i, utf16Len(c))
+		}
+	}
+	if strings.Join(chunks, "") != text {
+		t.Error("chunks do not reassemble the input")
+	}
+}
+
+func TestNormalizePreBlocks(t *testing.T) {
+	t.Run("short block is degraded to plain lines", func(t *testing.T) {
+		in := "📺 <b>TV news</b>\n<pre>21:30 · ZDF · heute journal\n23:30 · ARD · tagesthemen</pre>\n🔮 outlook"
+		want := "📺 <b>TV news</b>\n21:30 · ZDF · heute journal\n23:30 · ARD · tagesthemen\n🔮 outlook"
+		if got := normalizePreBlocks(in); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("three-line block is degraded", func(t *testing.T) {
+		in := "a<pre>1\n2\n3</pre>b"
+		want := "a1\n2\n3b"
+		if got := normalizePreBlocks(in); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("block at the line threshold keeps its tags", func(t *testing.T) {
+		in := "<pre>1\n2\n3\n4</pre>"
+		if got := normalizePreBlocks(in); got != in {
+			t.Errorf("4-line block must keep its tags, got %q", got)
+		}
+	})
+	t.Run("tall block keeps its tags", func(t *testing.T) {
+		in := "x<pre>1\n2\n3\n4\n5\n6\n7</pre>y"
+		if got := normalizePreBlocks(in); got != in {
+			t.Errorf("got %q, want unchanged", got)
+		}
+	})
+	t.Run("unclosed short block is degraded to the end", func(t *testing.T) {
+		in := "a<pre>only\ntwo"
+		want := "aonly\ntwo"
+		if got := normalizePreBlocks(in); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("block with attributes", func(t *testing.T) {
+		in := `a<pre language="go">x</pre>b`
+		want := "axb"
+		if got := normalizePreBlocks(in); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+	t.Run("no blocks", func(t *testing.T) {
+		in := "plain <b>text</b> with <3"
+		if got := normalizePreBlocks(in); got != in {
+			t.Errorf("got %q, want unchanged", got)
+		}
+	})
+	t.Run("mixed blocks", func(t *testing.T) {
+		in := "<pre>1\n2</pre>\nmid\n<pre>1\n2\n3\n4\n5</pre>"
+		want := "1\n2\nmid\n<pre>1\n2\n3\n4\n5</pre>"
+		if got := normalizePreBlocks(in); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+}
+
+func TestTelegramSendDegradesShortPreBlocks(t *testing.T) {
+	rec := &telegramRecorder{}
+	srv := httptest.NewServer(http.HandlerFunc(rec.handler))
+	defer srv.Close()
+
+	sender := NewTelegramSender("tok", "chat42", srv.Client(), testLogger())
+	sender.apiURL = srv.URL
+
+	text := "📺 <b>TV news</b>\n<pre>21:30 · ZDF · heute journal</pre>\n🔮 outlook"
+	if err := sender.Send(context.Background(), text); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.texts) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(rec.texts))
+	}
+	if strings.Contains(rec.texts[0], "<pre>") {
+		t.Errorf("short <pre> block should have been degraded to plain lines: %q", rec.texts[0])
+	}
+	if !strings.Contains(rec.texts[0], "21:30 · ZDF · heute journal") {
+		t.Errorf("block content lost: %q", rec.texts[0])
+	}
+}
+
+func TestTelegramSendKeepsTallPreBlocks(t *testing.T) {
+	rec := &telegramRecorder{}
+	srv := httptest.NewServer(http.HandlerFunc(rec.handler))
+	defer srv.Close()
+
+	sender := NewTelegramSender("tok", "chat42", srv.Client(), testLogger())
+	sender.apiURL = srv.URL
+
+	text := "🌤️ <b>Weather</b>\n<pre>1\n2\n3\n4\n5</pre>"
+	if err := sender.Send(context.Background(), text); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.texts) != 1 || rec.texts[0] != text {
+		t.Errorf("tall block must be sent unchanged, got %v", rec.texts)
+	}
+}

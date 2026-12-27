@@ -60,15 +60,23 @@ config with an `.example` file, logrus logging, a Makefile with
    emoji-rich formatting: 📰 *Top news* (sorted into 🏛️ Politics, 💶 Economy,
    ⚽ Sports, 🎭 Culture categories, deduplicated across sources),
    📧 *Emails*, ☀️ *PV system*, 🚗 *Car*, 🐱 *Cats*, 🌤️ *Weather* (7-day table in
-   `<pre>`), 📺 *TV news* (copy-pasteable `<pre>` block: start time, channel
-   and show per late-news edition, ⏰ on the edition inside the configured
-   window; the heute re-watch tip when nothing is in the slot), and a 🔮
+   `<pre>`), 📺 *TV news* (ready-made copy-pasteable `<pre>` block from the
+   tool, copied verbatim — always at least 5 lines: header, one line per
+   late-news edition with start–end time, channel and show, ⏰ on the edition
+   inside the configured window, plus window and legend lines; the heute
+   re-watch tip when nothing is in the slot), and a 🔮
    one-line outlook. Multiple news sources covering the same story
    are merged into a single bullet — no duplicate headlines.
 3. The brief is printed to stdout and sent to your Telegram chat, chunked to
    fit Telegram's 4096-unit message limit (counted in UTF-16 code units, so
-   emoji count double; chunks prefer newline boundaries and never split an
-   HTML tag). Messages are sent with Telegram's HTML parse mode, so the
+   emoji count double; chunks prefer newline boundaries, never split an
+   HTML tag and never split a `<pre>` block across two messages — a cut that
+   would land inside a block is moved before it, together with the section
+   header line above). `<pre>` blocks shorter than 4 lines are sent as plain
+   lines instead: Telegram clients add their own copy button to `<pre>`
+   blocks, and on Android the copy controls reliably show only for blocks of
+   a few lines, while plain lines are copyable via the normal message menu.
+   Messages are sent with Telegram's HTML parse mode, so the
    brief's <b> section headers render bold; the rest of the formatting relies
    on emojis, Unicode symbols and spacing. If Telegram rejects the markup,
    the affected chunk is resent as plain text. Rate limits (HTTP 429) and
@@ -260,16 +268,28 @@ sources:
     timezone: "Europe/Berlin"
 ```
 
-The tool checks the current day (the day the brief runs). The brief renders
-the editions as a compact monospace block inside `<pre>` tags — ready to
-copy and paste, like the weather table — one line per edition (start time,
+The tool checks the current day (the day the brief runs). The tool output
+ends with a ready-made monospace block inside `<pre>` tags that the prompt
+tells the model to copy into the brief verbatim. The block always has at
+least 5 lines — a header with date and timezone, one line per show (its
+editions, or a "not scheduled" / "schedule unavailable" status line), the
+window line and the ⏰ legend — one line per edition (start–end time,
 channel, show), with a trailing ⏰ marking the edition that starts inside
 the window:
 
 ```
-21:30 · ZDF · heute journal ⏰
-23:30 · ARD · tagesthemen
+<pre>Late news · 2026-10-29 · Europe/Berlin
+21:30–22:00 · ZDF · heute journal ⏰
+23:30–00:15 · ARD · tagesthemen
+Window 21:15–21:30
+⏰ = starts inside the window</pre>
 ```
+
+The height guarantee and the verbatim copy matter because Telegram clients
+show their copy controls for `<pre>` blocks only when the block is a few
+lines tall (short blocks sometimes get no copy controls on Android), and the
+delivery chunker never splits a `<pre>` block across two messages. Blocks
+shorter than 4 lines are degraded to plain lines before sending.
 
 If nothing starts inside the window, a line after the block suggests
 re-watching **heute** (19:00) in the ZDF Mediathek. Overnight repeats of the

@@ -164,12 +164,19 @@ systemd timer. Project layout follows hostmonitor conventions.
   "not airing today"**: a missing/renamed response key (`channels`,
   `http://zdf.de/rels/cmdm/broadcasts`) or a missing `daserste` channel is
   detected explicitly (`requireJSONKey`) and reported via the per-source
-  error lines. The brief section renders the editions as
-  a compact
-  monospace `<pre>` block (ready to copy and paste, like the weather table),
-  one line per edition: start–end time · channel · show, with a trailing ⏰ on
-  the edition inside the window; when nothing is in the slot, a line after
-  the block suggests re-watching **heute (19:00)** in the ZDF Mediathek.
+  error lines. The tool output ends with a ready-made
+  monospace `<pre>` block for the brief's TV news section that the prompt
+  tells the model to copy verbatim. The block always has at least 5 lines —
+  header with date and timezone, one line per show (its editions, or a
+  "not scheduled" / "schedule unavailable" status line), the window line and
+  the ⏰ legend — localized to the brief language, one line per edition:
+  start–end time · channel · show, with a trailing ⏰ on the edition inside
+  the window. The height guarantee matters because Telegram clients show
+  their copy controls for `<pre>` blocks only when the block is a few lines
+  tall (short blocks sometimes get no copy controls on Android); the chunker
+  additionally never splits a `<pre>` block across two messages. When nothing
+  is in the slot, a line after the block suggests re-watching
+  **heute (19:00)** in the ZDF Mediathek.
 - **EV** (`get_ev_status`): **VW group vehicles (ID.3, e-Golf, e-Up, Audi,
   Skoda, Seat, Cupra)** via the **EU Data Act portal**
   (`https://eu-data-act.vwgroup-datahub.com`) — the same source as
@@ -223,9 +230,9 @@ systemd timer. Project layout follows hostmonitor conventions.
 ### 3. Delivery
 - Brief printed to stdout and sent to Telegram (bot API `sendMessage` with
   `parse_mode=HTML`, so the brief's `<b>` section headers render bold and
-  `<pre>` blocks render as monospace),
-  split into ≤4000-UTF-16-unit chunks (Telegram counts the 4096 hard limit in
-  UTF-16 code units, so astral emoji count double; rune-safe so no multi-byte
+  `<pre>` blocks render as monospace). The text is split into
+  ≤4000-UTF-16-unit chunks (Telegram counts the 4096 hard limit in UTF-16
+  code units, so astral emoji count double; rune-safe so no multi-byte
   character is split, newline-preferred, never splitting inside an HTML tag,
   with a bounded tag slack so even an unclosed tag stays under the limit;
   no character is dropped at a boundary — `strings.Join(chunks, "")`
@@ -239,6 +246,16 @@ systemd timer. Project layout follows hostmonitor conventions.
   `*url.Error` embeds the request URL, which contains it). Delivery uses a
   fresh 2-minute deadline derived from the signal context — the 15-minute
   run context may be nearly expired after a long generation.
+  `<pre>...</pre>` blocks are kept in one piece: a cut that would land inside
+  a block is moved before it, together with the section header line above, so
+  a block never ends up split across two messages (only a block that alone
+  exceeds a whole message is split, as a last resort); no character is
+  dropped at any cut. Before chunking, `<pre>` blocks with fewer than
+  `minPreBlockLines` (4) text lines are degraded to plain lines with the tags
+  stripped — Telegram clients render `<pre>` blocks with their own copy
+  button, and on Android the copy controls reliably show only for blocks of
+  a few lines, while plain lines are copyable via the normal message menu in
+  every client.
 - The Mistral client likewise retries one `chat/completions` call up to 3
   times on transient failures (HTTP 429/5xx with backoff honoring
   `Retry-After` — integer seconds or HTTP date — and transient network
@@ -286,10 +303,11 @@ systemd timer. Project layout follows hostmonitor conventions.
   🐱 Cats (🏠/🌳, with the time the location last changed),
   🌤️ Weather (7-day monospace table inside `<pre>` tags, one line per day
   with weather emoji, temperature, precipitation and sunshine hours), 📺 TV
-  news (copy-pasteable monospace `<pre>` block, one line per late-news
-  edition: start–end time · channel · show, trailing ⏰ on the edition inside the
-  configured window; a heute 19:00 re-watch tip line after the block when
-  nothing is in the slot), 🔮 outlook.
+  news (ready-made monospace `<pre>` block from the tool, copied verbatim:
+  always ≥5 lines — header, one line per show, window, ⏰ legend — one line
+  per late-news edition: start–end time · channel · show, trailing ⏰ on the
+  edition inside the configured window; a heute 19:00 re-watch tip line after
+  the block when nothing is in the slot), 🔮 outlook.
 - **Mistral Content type**: newer Mistral models return `content` as an array
   of content parts (`[{"type":"text","text":"..."}]`) instead of a plain
   string. The `Content` type in `mistral.go` is a string-based type with
@@ -332,7 +350,9 @@ systemd timer. Project layout follows hostmonitor conventions.
     (parallel execution, message threading, max iterations, error paths).
   - `EmailFetcher` interface → fake fetcher for tool/state/dedupe tests.
   - `httptest.Server` for Mistral request shape, SMA Webconnect flow (login,
-    getValues parsing, 401 re-login, error mapping), Telegram chunking/429,
+    getValues parsing, 401 re-login, error mapping), Telegram chunking
+    (UTF-16 limits, tag slack, atomic `<pre>` blocks, short-block
+    degradation)/429,
     web-page extraction (HTML articles + RSS feeds), weather API parsing, the
     gosure→petStatus mapping (inside/outside, missing position/since), and
     the ARD/ZDF program APIs (response shapes, nested timeSlots, pagination,
@@ -409,7 +429,12 @@ When making changes to the codebase:
    `<table>` elements. If the model still emits markup Telegram rejects (400
    "can't parse entities"), the affected chunk is resent once as plain text
    with only Telegram-supported tags stripped (legitimate angle-bracket text
-   like `a < b` survives), so delivery never fails on formatting.
+   like `a < b` survives), so delivery never fails on formatting. Telegram
+   clients add their own copy button to `<pre>` blocks; on Android the copy
+   controls reliably appear only for blocks of a few lines, which is why the
+   TV block is built to always have ≥5 lines, the chunker never splits
+   `<pre>` blocks across messages, and blocks shorter than
+   `minPreBlockLines` (4) lines are sent as plain lines instead.
 6. **EV data freshness**: the EU Data Act portal delivers a dataset roughly
    every 15 minutes and only while the vehicle is active (driving or
    charging); a parked car's SoC/range may be hours old. The one-time browser

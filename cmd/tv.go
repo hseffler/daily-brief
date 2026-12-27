@@ -20,7 +20,7 @@ import (
 // The TV source checks the evening program of the German public broadcasters
 // ARD (Das Erste) and ZDF for the coming day: do the late news editions
 // heute-journal (ZDF) and tagesthemen (ARD) start early, within a configured
-// window (default 21:15-21:30)?
+// window (default 21:30-22:00)?
 //
 // Both broadcasters expose the program through public JSON APIs, no account
 // needed:
@@ -46,11 +46,11 @@ const (
 	zdfBroadcastsPath  = "/cmdm/epg/broadcasts"
 	zdfServiceZDF      = "zdf"
 
-	// The default check window: late news editions starting between 21:15
-	// and 21:30 (inclusive) are reported; otherwise the brief suggests
+	// The default check window: late news editions starting between 21:30
+	// and 22:00 (inclusive) are reported; otherwise the brief suggests
 	// re-watching heute (19:00) in the ZDF Mediathek.
-	defaultTVWindowStart = 21*60 + 15
-	defaultTVWindowEnd   = 21*60 + 30
+	defaultTVWindowStart = 21*60 + 30
+	defaultTVWindowEnd   = 22 * 60
 
 	zdfBroadcastsLimit   = 100
 	zdfBroadcastsMaxPage = 10
@@ -163,7 +163,7 @@ func formatClock(min int) string {
 	return fmt.Sprintf("%02d:%02d", min/60, min%60)
 }
 
-// tvWindowLabel renders a window as "21:15–21:30".
+// tvWindowLabel renders a window as "21:30–22:00".
 func tvWindowLabel(start, end int) string {
 	return formatClock(start) + "–" + formatClock(end)
 }

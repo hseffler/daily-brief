@@ -142,8 +142,8 @@ sources:
   # (programm-api.ard.de) and ZDF (api.zdf.de) — free, no account needed.
   tv:
     enabled: true
-    window_start: "21:15"                # report editions starting from here ...
-    window_end: "21:30"                  # ... to here (both inclusive)
+    window_start: "21:30"                # report editions starting from here ...
+    window_end: "22:00"                  # ... to here (both inclusive)
     timezone: "Europe/Berlin"            # the channels' program day
     timeout_seconds: 15
     # ard_url: "https://programm-api.ard.de"  # only override for proxies/tests

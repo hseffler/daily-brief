@@ -90,11 +90,11 @@ sources:
 	if cfg.Sources.EV.TimeoutSeconds != 30 {
 		t.Errorf("default EV timeout: got %d, want 30", cfg.Sources.EV.TimeoutSeconds)
 	}
-	if cfg.Sources.TV.WindowStart != "21:15" {
-		t.Errorf("default TV window_start: got %q, want 21:15", cfg.Sources.TV.WindowStart)
+	if cfg.Sources.TV.WindowStart != "21:30" {
+		t.Errorf("default TV window_start: got %q, want 21:30", cfg.Sources.TV.WindowStart)
 	}
-	if cfg.Sources.TV.WindowEnd != "21:30" {
-		t.Errorf("default TV window_end: got %q, want 21:30", cfg.Sources.TV.WindowEnd)
+	if cfg.Sources.TV.WindowEnd != "22:00" {
+		t.Errorf("default TV window_end: got %q, want 22:00", cfg.Sources.TV.WindowEnd)
 	}
 	if cfg.Sources.TV.Timezone != "Europe/Berlin" {
 		t.Errorf("default TV timezone: got %q, want Europe/Berlin", cfg.Sources.TV.Timezone)

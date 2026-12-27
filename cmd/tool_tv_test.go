@@ -47,11 +47,11 @@ func TestTVToolRunEditionInWindow(t *testing.T) {
 
 	for _, want := range []string{
 		"Late TV news for Sat 2026-10-17 (program of Das Erste and ZDF, times in Europe/Berlin):",
-		"- ZDF heute journal: 21:15–21:45 — INSIDE the 21:15–21:30 window",
-		"- ZDF heute journal: 21:45–22:00 — outside the 21:15–21:30 window",
-		"- ARD (Das Erste) tagesthemen: 21:14–21:29 — outside the 21:15–21:30 window",
-		"- ARD (Das Erste) tagesthemen: 22:15–22:45 — outside the 21:15–21:30 window",
-		"Verdict: heute journal (ZDF) at 21:15 starts within the 21:15–21:30 window.",
+		"- ZDF heute journal: 21:15–21:45 — outside the 21:30–22:00 window",
+		"- ZDF heute journal: 21:45–22:00 — INSIDE the 21:30–22:00 window",
+		"- ARD (Das Erste) tagesthemen: 21:14–21:29 — outside the 21:30–22:00 window",
+		"- ARD (Das Erste) tagesthemen: 22:15–22:45 — outside the 21:30–22:00 window",
+		"Verdict: heute journal (ZDF) at 21:45 starts within the 21:30–22:00 window.",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
@@ -66,13 +66,13 @@ func TestTVToolRunEditionInWindow(t *testing.T) {
 }
 
 func TestTVToolRunNothingInWindow(t *testing.T) {
-	// Regular evening: heute journal at 21:45, tagesthemen at 22:15 — nothing
-	// in the 21:15–21:30 window, so the verdict is the fallback case.
+	// Regular evening: heute journal at 22:30, tagesthemen at 22:15 — nothing
+	// in the 21:30–22:00 window, so the verdict is the fallback case.
 	ard := `{"channels":[{"id":"daserste","timeSlots":[
 		{"broadcastedOn":"2026-10-17T22:15:00+02:00","broadcastEnd":"2026-10-17T22:45:00+02:00","coreTitle":"tagesthemen"}
 	]}]}`
 	zdf := `{"http://zdf.de/rels/cmdm/broadcasts":[
-		{"effectiveAirtimeBegin":"2026-10-17T21:45:00+02:00","effectiveAirtimeEnd":"2026-10-17T22:00:00+02:00","title":"heute journal"}
+		{"effectiveAirtimeBegin":"2026-10-17T22:30:00+02:00","effectiveAirtimeEnd":"2026-10-17T22:45:00+02:00","title":"heute journal"}
 	]}`
 	tool := serveTVFakes(t, ard, zdf, 200, 200)
 
@@ -80,7 +80,7 @@ func TestTVToolRunNothingInWindow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if !strings.Contains(out, "Verdict: no heute-journal or tagesthemen edition starts within the 21:15–21:30 window.") {
+	if !strings.Contains(out, "Verdict: no heute-journal or tagesthemen edition starts within the 21:30–22:00 window.") {
 		t.Errorf("expected the empty-window verdict:\n%s", out)
 	}
 }
@@ -102,7 +102,7 @@ func TestTVToolRunMissingShows(t *testing.T) {
 	for _, want := range []string{
 		"- tagesthemen (ARD): not in the schedule for this day",
 		"- heute journal (ZDF): not in the schedule for this day",
-		"Verdict: no heute-journal or tagesthemen edition starts within the 21:15–21:30 window.",
+		"Verdict: no heute-journal or tagesthemen edition starts within the 21:30–22:00 window.",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
@@ -122,7 +122,7 @@ func TestTVToolRunOneSourceFails(t *testing.T) {
 	if !strings.Contains(out, "- ARD: schedule unavailable (ARD program request failed: HTTP status 500)") {
 		t.Errorf("expected an ARD error line:\n%s", out)
 	}
-	if !strings.Contains(out, "Verdict: heute journal (ZDF) at 21:15 starts within the 21:15–21:30 window.") {
+	if !strings.Contains(out, "Verdict: heute journal (ZDF) at 21:45 starts within the 21:30–22:00 window.") {
 		t.Errorf("expected the ZDF verdict:\n%s", out)
 	}
 }
@@ -173,7 +173,7 @@ func TestFormatTVNewsScheduleZeroEnd(t *testing.T) {
 	editions := []tvEdition{{Show: "heute journal", Channel: "ZDF", Start: start, InWindow: true}}
 
 	out := formatTVNewsSchedule(day, editions, nil, nil, defaultTVWindowStart, defaultTVWindowEnd, loc, "en")
-	if !strings.Contains(out, "- ZDF heute journal: 21:30 — INSIDE the 21:15–21:30 window") {
+	if !strings.Contains(out, "- ZDF heute journal: 21:30 — INSIDE the 21:30–22:00 window") {
 		t.Errorf("expected start-only rendering:\n%s", out)
 	}
 }
@@ -183,12 +183,12 @@ func TestFormatTVNewsScheduleMultipleInWindow(t *testing.T) {
 	day := time.Date(2026, 10, 17, 0, 0, 0, 0, loc)
 	at := func(h, m int) time.Time { return time.Date(2026, 10, 17, h, m, 0, 0, loc) }
 	editions := []tvEdition{
-		{Show: "heute journal", Channel: "ZDF", Start: at(21, 30), InWindow: true},
-		{Show: "tagesthemen", Channel: "ARD (Das Erste)", Start: at(21, 15), InWindow: true},
+		{Show: "heute journal", Channel: "ZDF", Start: at(21, 45), InWindow: true},
+		{Show: "tagesthemen", Channel: "ARD (Das Erste)", Start: at(21, 30), InWindow: true},
 	}
 
 	out := formatTVNewsSchedule(day, editions, nil, nil, defaultTVWindowStart, defaultTVWindowEnd, loc, "en")
-	if !strings.Contains(out, "Verdict: tagesthemen (ARD (Das Erste)) at 21:15, heute journal (ZDF) at 21:30 start within the 21:15–21:30 window.") {
+	if !strings.Contains(out, "Verdict: tagesthemen (ARD (Das Erste)) at 21:30, heute journal (ZDF) at 21:45 start within the 21:30–22:00 window.") {
 		t.Errorf("expected the plural verdict:\n%s", out)
 	}
 }
@@ -254,7 +254,7 @@ func TestFormatTVNewsBlockContent(t *testing.T) {
 		"Late news · 2026-10-29 · Europe/Berlin",
 		"21:30–22:00 · ZDF · heute journal ⏰",
 		"23:30–00:15 · ARD · tagesthemen",
-		"Window 21:15–21:30",
+		"Window 21:30–22:00",
 		"⏰ = starts inside the window",
 	} {
 		if !strings.Contains(block, want) {
@@ -294,7 +294,7 @@ func TestFormatTVNewsBlockGerman(t *testing.T) {
 	block := formatTVNewsBlock(day, nil, nil, defaultTVWindowStart, defaultTVWindowEnd, loc, "de")
 	for _, want := range []string{
 		"Spätnachrichten · 2026-10-29 · Europe/Berlin",
-		"Zeitfenster 21:15–21:30",
+		"Zeitfenster 21:30–22:00",
 		"⏰ = beginnt im Zeitfenster",
 		"entfällt heute",
 	} {
@@ -308,12 +308,12 @@ func TestFormatTVNewsBlockZeroEnd(t *testing.T) {
 	// An edition without an end time renders the start time only.
 	loc, _ := time.LoadLocation("Europe/Berlin")
 	day := time.Date(2026, 10, 29, 0, 0, 0, 0, loc)
-	start := time.Date(2026, 10, 29, 21, 30, 0, 0, loc)
+	start := time.Date(2026, 10, 29, 21, 45, 0, 0, loc)
 	block := formatTVNewsBlock(day, []tvEdition{{Show: "heute journal", Channel: "ZDF", Start: start, InWindow: true}}, nil, defaultTVWindowStart, defaultTVWindowEnd, loc, "en")
-	if !strings.Contains(block, "21:30 · ZDF · heute journal ⏰") {
+	if !strings.Contains(block, "21:45 · ZDF · heute journal ⏰") {
 		t.Errorf("expected start-only line:\n%s", block)
 	}
-	if strings.Contains(block, "21:30–") {
+	if strings.Contains(block, "21:45–") {
 		t.Errorf("unexpected end time:\n%s", block)
 	}
 }

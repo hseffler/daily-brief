@@ -533,7 +533,7 @@ func TestSplitTelegramPreBlockMovesWhole(t *testing.T) {
 	block := "<pre>Late news · 2026-10-29 · Europe/Berlin\n" +
 		"21:30–22:00 · ZDF · heute journal ⏰\n" +
 		"23:30–00:15 · ARD · tagesthemen\n" +
-		"Window 21:15–21:30\n" +
+		"Window 21:30–22:00\n" +
 		"⏰ = starts inside the window</pre>"
 	// Filler sized so the block starts 10 units before the hard limit and
 	// therefore straddles it.
@@ -579,7 +579,7 @@ func TestSplitTelegramPreBlocksNeverSplit(t *testing.T) {
 	tv := "<pre>Late news · 2026-10-29 · Europe/Berlin\n" +
 		"21:30–22:00 · ZDF · heute journal ⏰\n" +
 		"23:30–00:15 · ARD · tagesthemen\n" +
-		"Window 21:15–21:30\n" +
+		"Window 21:30–22:00\n" +
 		"⏰ = starts inside the window</pre>"
 	brief := "📰 <b>Top news</b>\n▪ story one\n▪ story two\n▪ story three\n\n" +
 		"🌤️ <b>Weather</b>\n" + weather + "\n\n" +

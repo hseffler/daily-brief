@@ -55,7 +55,7 @@ config with an `.example` file, logrus logging, a Makefile with
      (Das Erste) and ZDF from their public program APIs (no account needed)
      and checks whether the late news editions **heute-journal** (ZDF) and
      **tagesthemen** (ARD) start early, within a configured window (default
-     21:15–21:30).
+     21:30–22:00).
 2. The model writes the final brief (English by default, configurable) with
    emoji-rich formatting: 📰 *Top news* (sorted into 🏛️ Politics, 💶 Economy,
    ⚽ Sports, 🎭 Culture categories, deduplicated across sources),
@@ -122,7 +122,7 @@ comments. The important ones:
 | `sources.weather` | Open-Meteo: `latitude`, `longitude`, `timezone`, `days` (default 7) |
 | `sources.ev` | VW group EV via the EU Data Act portal: `brand` (default `Volkswagen`), `user`, `password`, optional `vin`, timeout |
 | `sources.pets` | Cats via the SureFlap cat flap (Sure Petcare cloud API): `email`, `password` (your Sure Petcare account), `timezone` (default `Europe/Berlin`) |
-| `sources.tv` | TV news: `window_start`/`window_end` (default `21:15`/`21:30`), `timezone` (default `Europe/Berlin`), timeout |
+| `sources.tv` | TV news: `window_start`/`window_end` (default `21:30`/`22:00`), `timezone` (default `Europe/Berlin`), timeout |
 | `telegram.token` / `telegram.chat_id` | Bot token from @BotFather; chat id via `getUpdates` |
 
 ### Posteo (email source)
@@ -251,7 +251,7 @@ a weather emoji (☀️ 🌤️ ⛅ ☁️ 🌧️ 🌦️ ❄️ ⛈️ 🌫️
 
 `get_tv_news_schedule` fetches the coming day's program of **Das Erste**
 (ARD) and **ZDF** and checks whether the late news editions start early —
-within the configured window (default **21:15–21:30**). The sources are the
+within the configured window (default **21:30–22:00**). The sources are the
 broadcaster's own public program APIs, free and without an account:
 
 - ARD: `https://programm-api.ard.de/program/api/program?day=…`
@@ -263,8 +263,8 @@ broadcaster's own public program APIs, free and without an account:
 sources:
   tv:
     enabled: true
-    window_start: "21:15"   # report editions starting from here ...
-    window_end: "21:30"     # ... to here (both inclusive)
+    window_start: "21:30"   # report editions starting from here ...
+    window_end: "22:00"     # ... to here (both inclusive)
     timezone: "Europe/Berlin"
 ```
 
@@ -281,7 +281,7 @@ the window:
 <pre>Late news · 2026-10-29 · Europe/Berlin
 21:30–22:00 · ZDF · heute journal ⏰
 23:30–00:15 · ARD · tagesthemen
-Window 21:15–21:30
+Window 21:30–22:00
 ⏰ = starts inside the window</pre>
 ```
 

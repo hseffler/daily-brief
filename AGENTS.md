@@ -153,7 +153,7 @@ systemd timer. Project layout follows hostmonitor conventions.
   Europe/Berlin): it collects the **heute journal** (ZDF) and **tagesthemen**
   (ARD) editions (deduplicated by show + start time) and reports which start
   within the configured window
-  (`sources.tv.window_start`/`window_end`, default 21:15–21:30, inclusive).
+  (`sources.tv.window_start`/`window_end`, default 21:30–22:00, inclusive).
   Editions starting before 06:00 are ignored — the small hours carry overnight
   repeats of the previous evening (e.g. the ~00:20 heute journal repeat),
   which belong to the previous program day. The short late-night bulletin

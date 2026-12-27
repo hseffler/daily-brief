@@ -14,7 +14,7 @@ import (
 // newTVTool creates the get_tv_news_schedule tool: it fetches the ARD (Das
 // Erste) and ZDF program for the coming day and checks whether the late news
 // editions heute-journal (ZDF) and tagesthemen (ARD) start within the
-// configured window (default 21:15-21:30). lang is the brief language
+// configured window (default 21:30-22:00). lang is the brief language
 // ("en"/"de") used for the fixed lines of the ready-made block.
 func newTVTool(client *tvClient, lang string, logger *logrus.Logger) Tool {
 	return Tool{

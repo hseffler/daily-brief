@@ -39,10 +39,11 @@ const cannedARDProgram = `{"channels":[
 
 // cannedZDFBroadcasts covers: an overnight heute journal repeat at 00:20
 // (must be filtered out), the 19:00 heute main edition and heute Xpress
-// (neither matches), a heute journal at 21:15 (inside the default window, via
-// the airtimeBegin fallback), a "heute-journal" (hyphenated) at 21:45
-// (outside), a "heute journal update" at 23:50 (a different program — must
-// NOT match), and an entry for the next day (must be filtered out).
+// (neither matches), a heute journal at 21:15 (outside the default window,
+// via the airtimeBegin fallback), a "heute-journal" (hyphenated) at 21:45
+// (inside the default window), a "heute journal update" at 23:50 (a different
+// program — must NOT match), and an entry for the next day (must be filtered
+// out).
 const cannedZDFBroadcasts = `{"http://zdf.de/rels/cmdm/broadcasts":[
 	{"effectiveAirtimeBegin":"2026-10-17T00:20:00+02:00","effectiveAirtimeEnd":"2026-10-17T00:40:00+02:00","title":"heute journal","subtitle":"overnight repeat"},
 	{"effectiveAirtimeBegin":"2026-10-17T19:00:00+02:00","effectiveAirtimeEnd":"2026-10-17T19:20:00+02:00","title":"heute","subtitle":""},
@@ -104,8 +105,8 @@ func TestTVLateNewsEditions(t *testing.T) {
 		}
 	}
 
-	// Sorted by start time: 21:14 tagesthemen (out), 21:15 heute journal (in),
-	// 21:45 heute journal (out), 22:15 tagesthemen (out).
+	// Sorted by start time: 21:14 tagesthemen (out), 21:15 heute journal (out),
+	// 21:45 heute journal (in), 22:15 tagesthemen (out).
 	want := []struct {
 		show     string
 		channel  string
@@ -114,8 +115,8 @@ func TestTVLateNewsEditions(t *testing.T) {
 		inWindow bool
 	}{
 		{"tagesthemen", "ARD (Das Erste)", "21:14", "21:29", false},
-		{"heute journal", "ZDF", "21:15", "21:45", true},
-		{"heute journal", "ZDF", "21:45", "22:00", false},
+		{"heute journal", "ZDF", "21:15", "21:45", false},
+		{"heute journal", "ZDF", "21:45", "22:00", true},
 		{"tagesthemen", "ARD (Das Erste)", "22:15", "22:45", false},
 	}
 	for i, w := range want {
@@ -506,15 +507,15 @@ func ExampleformatTVNewsSchedule() {
 	fmt.Print(formatTVNewsSchedule(day, editions, nil, nil, defaultTVWindowStart, defaultTVWindowEnd, loc, "en"))
 	// Output:
 	// Late TV news for Sat 2026-10-17 (program of Das Erste and ZDF, times in Europe/Berlin):
-	// - ZDF heute journal: 21:30–21:45 — INSIDE the 21:15–21:30 window
-	// - ARD (Das Erste) tagesthemen: 22:15–22:45 — outside the 21:15–21:30 window
-	// Verdict: heute journal (ZDF) at 21:30 starts within the 21:15–21:30 window.
+	// - ZDF heute journal: 21:30–21:45 — INSIDE the 21:30–22:00 window
+	// - ARD (Das Erste) tagesthemen: 22:15–22:45 — outside the 21:30–22:00 window
+	// Verdict: heute journal (ZDF) at 21:30 starts within the 21:30–22:00 window.
 	//
 	// Ready-made <pre> block for the TV news section — copy it into the brief verbatim, exactly as returned (tags and all lines included); do not reformat, shorten, translate or re-wrap it. It always has at least 5 lines so the Telegram app shows its copy controls:
 	// <pre>Late news · 2026-10-17 · Europe/Berlin
 	// 21:30–21:45 · ZDF · heute journal ⏰
 	// 22:15–22:45 · ARD · tagesthemen
-	// Window 21:15–21:30
+	// Window 21:30–22:00
 	// ⏰ = starts inside the window</pre>
 }
 

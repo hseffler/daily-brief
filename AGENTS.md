@@ -263,7 +263,8 @@ systemd timer. Project layout follows hostmonitor conventions.
   errors are returned at once.
 - If brief generation fails, a short HTML-escaped failure notice is sent to
   the Telegram chat (fresh 60s deadline) before the run exits non-zero, so a
-  failed daily run is never silent.
+  failed daily run is never silent; an empty brief from the model counts as
+  a failure, and Send skips empty text instead of posting an empty message.
 
 ### 4. Configuration & lifecycle
 - YAML config (`daily-brief.yaml`), `-config` flag (default

@@ -546,7 +546,7 @@ func TestSplitTelegramPreBlockMovesWhole(t *testing.T) {
 	}
 	blockChunks := 0
 	for i, c := range chunks {
-		if utf16Len(c) > maxLen+tagSlackUnits {
+		if utf16Len(c) > maxLen+tagSlackUnits+1 {
 			t.Errorf("chunk %d too long: %d units", i, utf16Len(c))
 		}
 		if strings.Contains(c, block) {
@@ -592,7 +592,7 @@ func TestSplitTelegramPreBlocksNeverSplit(t *testing.T) {
 			if c == "" {
 				t.Errorf("maxLen=%d: empty chunk %d", maxLen, i)
 			}
-			if utf16Len(c) > maxLen+tagSlackUnits {
+			if utf16Len(c) > maxLen+tagSlackUnits+1 {
 				t.Errorf("maxLen=%d: chunk %d too long (%d units)", maxLen, i, utf16Len(c))
 			}
 		}
@@ -637,7 +637,7 @@ func TestSplitTelegramHugePreBlockLastResort(t *testing.T) {
 		if c == "" {
 			t.Errorf("empty chunk %d", i)
 		}
-		if utf16Len(c) > maxLen+tagSlackUnits {
+		if utf16Len(c) > maxLen+tagSlackUnits+1 {
 			t.Errorf("chunk %d too long: %d units", i, utf16Len(c))
 		}
 	}
@@ -743,5 +743,77 @@ func TestTelegramSendKeepsTallPreBlocks(t *testing.T) {
 	defer rec.mu.Unlock()
 	if len(rec.texts) != 1 || rec.texts[0] != text {
 		t.Errorf("tall block must be sent unchanged, got %v", rec.texts)
+	}
+}
+
+func TestSplitTelegramAdjacentPreBlocks(t *testing.T) {
+	// Regression: the preferred newline cut fell inside the first of two
+	// adjacent blocks while the hard cut landed in the second; the first
+	// block must still stay whole (the cut moves to its close).
+	const M = 4000
+	b1 := "<pre>1\n2\n3\n" + strings.Repeat("a", M-90) + "\nz</pre>"
+	b2 := "<pre>" + strings.Repeat("b", 80) + "\n1\n2\n3\n4</pre>"
+	text := b1 + b2
+	chunks := splitTelegram(text, M)
+	for _, block := range []string{b1, b2} {
+		whole := 0
+		for _, c := range chunks {
+			if strings.Contains(c, block) {
+				whole++
+			}
+		}
+		if whole != 1 {
+			t.Errorf("block (%d units) appears whole in %d chunks", utf16Len(block), whole)
+		}
+	}
+	if strings.Join(chunks, "") != text {
+		t.Error("chunks do not reassemble the input")
+	}
+	for i, c := range chunks {
+		if utf16Len(c) > M+tagSlackUnits+1 {
+			t.Errorf("chunk %d too long: %d units", i, utf16Len(c))
+		}
+	}
+}
+
+func TestSplitTelegramEmptyInput(t *testing.T) {
+	if chunks := splitTelegram("", 4000); len(chunks) != 0 {
+		t.Errorf("empty input must yield no chunks, got %v", chunks)
+	}
+}
+
+func TestScanTagUTF16Bound(t *testing.T) {
+	// The slack bound is counted in UTF-16 units, not runes: a tag with
+	// astral characters must not parse as bounded when its UTF-16 length
+	// exceeds tagSlackUnits.
+	astral := "<pre " + strings.Repeat("🔋", 50) + ">" // 106 units, 56 runes
+	if _, _, _, ok := scanTag([]rune(astral), 0); ok {
+		t.Error("astral tag over the UTF-16 slack bound must not parse as a tag")
+	}
+	if end, name, closing, ok := scanTag([]rune("<pre>"), 0); !ok || end != 5 || name != "pre" || closing {
+		t.Errorf("plain <pre> must parse: end=%d name=%q closing=%v ok=%v", end, name, closing, ok)
+	}
+	if _, _, _, ok := scanTag([]rune(`<pre language="go">`), 0); !ok {
+		t.Error("attributed <pre> within the bound must parse")
+	}
+}
+
+func TestTelegramSendEmptyTextSendsNothing(t *testing.T) {
+	rec := &telegramRecorder{}
+	srv := httptest.NewServer(http.HandlerFunc(rec.handler))
+	defer srv.Close()
+
+	sender := NewTelegramSender("tok", "chat42", srv.Client(), testLogger())
+	sender.apiURL = srv.URL
+
+	for _, text := range []string{"", "<pre></pre>"} {
+		if err := sender.Send(context.Background(), text); err != nil {
+			t.Errorf("Send(%q): %v", text, err)
+		}
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.requests != 0 {
+		t.Errorf("expected no requests for empty text, got %d", rec.requests)
 	}
 }

@@ -31,7 +31,8 @@ const (
 	// (e.g. a stray "<b" with no ">"): without it the chunk could grow past
 	// telegramMaxMessageLen and Telegram would reject it as too long. Any
 	// legitimate tag (<pre>, </pre>, <b>, ...) is far shorter than this, and
-	// the worst-case chunk stays at maxLen+tagSlackUnits = 4090 < 4096.
+	// the worst-case chunk stays at maxLen+tagSlackUnits+1 = 4091 < 4096 (an
+	// astral rune can overshoot the bound by one unit).
 	tagSlackUnits = 90
 	// minPreBlockLines is the minimum number of text lines a <pre> block must
 	// have to keep its tags. Telegram clients render <pre> blocks with their
@@ -95,6 +96,10 @@ func NewTelegramSender(token, chatID string, httpClient *http.Client, logger *lo
 // delivery never fails on formatting.
 func (t *TelegramSender) Send(ctx context.Context, text string) error {
 	chunks := splitTelegram(normalizePreBlocks(text), telegramChunkLen)
+	if len(chunks) == 0 {
+		t.logger.Warn("nothing to send: text is empty after normalization")
+		return nil
+	}
 	for i, chunk := range chunks {
 		err := t.sendChunk(ctx, chunk, "HTML")
 		if isEntityParseError(err) {
@@ -170,7 +175,14 @@ func scanTag(runes []rune, i int) (end int, name string, closing bool, ok bool) 
 		return 0, "", false, false // e.g. "<pre-x" is not a <pre> tag
 	}
 	name = strings.ToLower(string(runes[nameStart:j]))
-	for ; j < len(runes) && j-i <= tagSlackUnits; j++ {
+	// The slack bound is counted in UTF-16 units, like the chunk limit:
+	// '<', an optional '/' and the name are ASCII, the rest is counted.
+	units := j - i
+	for ; j < len(runes); j++ {
+		units += utf16Units(runes[j])
+		if units > tagSlackUnits {
+			return 0, "", false, false
+		}
 		switch runes[j] {
 		case '<':
 			return 0, "", false, false
@@ -240,13 +252,13 @@ func spanContaining(spans []preSpan, cut int) *preSpan {
 }
 
 // adjustCutForPre keeps <pre> blocks in one piece: a cut that would land
-// inside a block (or the header line above it) is moved so the whole unit
-// travels to the next chunk — a block split across two Telegram messages
-// cannot be copied as one piece from the app. start is the first rune of the
-// current chunk, cut the preferred cut, hard the hard-limit cut and nlCut
-// the preferred newline cut (the position after the newline, -1 when there
-// is none). The returned cut is always > start so chunking progresses; a
-// block that alone fills a whole message is split as a last resort.
+// inside a block (or the header line above it) is moved so the block stays
+// whole — a block split across two Telegram messages cannot be copied as one
+// piece from the app. start is the first rune of the current chunk, cut the
+// preferred cut, hard the hard-limit cut and nlCut the preferred newline cut
+// (the position after the newline, -1 when there is none). The returned cut
+// is always > start so chunking progresses; a block that alone fills a whole
+// message is split as a last resort.
 func adjustCutForPre(spans []preSpan, start, cut, hard, nlCut int) int {
 	sp := spanContaining(spans, cut)
 	if sp == nil {
@@ -259,6 +271,12 @@ func adjustCutForPre(spans []preSpan, start, cut, hard, nlCut int) int {
 	}
 	if alt > start && alt != cut && spanContaining(spans, alt) == nil {
 		return alt
+	}
+	// Complete the block in the current chunk when it ends at or before the
+	// hard cut — this also covers a hard cut that landed in a later block
+	// while the preferred cut fell inside this one.
+	if sp.close > start && sp.close <= hard {
+		return sp.close
 	}
 	if sp.unit > start {
 		return sp.unit
@@ -273,12 +291,15 @@ func adjustCutForPre(spans []preSpan, start, cut, hard, nlCut int) int {
 // (plus a small slack for HTML tags, see tagSlackUnits). It prefers to break
 // at a newline; if none is found in the first half of the window it breaks at
 // the hard limit. Chunking is rune-based so multi-byte characters are never
-// split, and it never breaks inside an HTML tag (<...>), so chunks stay
-// well-formed when sent with parse_mode=HTML. A tag straddling the limit is
-// kept whole, which can push that chunk a few units past maxLen — but never
-// past maxLen+tagSlackUnits, so even an unclosed tag cannot produce a chunk
-// exceeding Telegram's hard limit. No character is dropped at a boundary:
-// strings.Join(chunks, "") always reassembles the input.
+// split, and it never breaks inside an HTML tag that fits within the slack,
+// so chunks stay well-formed when sent with parse_mode=HTML. A tag
+// straddling the limit is kept whole, which can push that chunk a few units
+// past maxLen — at most maxLen+tagSlackUnits+1 (an astral rune can overshoot
+// the slack by one unit), still below Telegram's hard limit. A tag longer
+// than the slack, or an unclosed one, is cut at the slack bound; the
+// plain-text fallback then delivers that chunk. No character is dropped at a
+// boundary: strings.Join(chunks, "") always reassembles the input. Empty
+// input yields no chunks.
 //
 // <pre>...</pre> blocks are kept in one piece: a cut that would land inside
 // a block is moved before the block, together with the line directly above
@@ -287,6 +308,9 @@ func adjustCutForPre(spans []preSpan, start, cut, hard, nlCut int) int {
 // last resort.
 func splitTelegram(text string, maxLen int) []string {
 	runes := []rune(text)
+	if len(runes) == 0 {
+		return nil
+	}
 	if utf16Len(text) <= maxLen {
 		return []string{text}
 	}
@@ -350,7 +374,8 @@ func splitTelegram(text string, maxLen int) []string {
 }
 
 // normalizePreBlocks strips the <pre>...</pre> tags of blocks with fewer
-// than minPreBlockLines text lines, keeping their content as plain lines.
+// than minPreBlockLines text lines, keeping their content as plain lines
+// (unclosed blocks run to the end of the text and are stripped the same way).
 // Telegram clients render <pre> blocks with their own copy button, and on
 // Android the copy controls reliably show only for blocks of a few lines —
 // short blocks sometimes get no copy controls at all. Plain lines can be

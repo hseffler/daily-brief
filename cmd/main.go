@@ -21,6 +21,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"html"
@@ -81,6 +82,11 @@ func main() {
 	defer cancel()
 
 	brief, err := generateBrief(runCtx, cfg, logger)
+	if err == nil && strings.TrimSpace(brief) == "" {
+		// An empty brief is a failed run: treat it like a generation error so
+		// the failure notice goes out instead of sending an empty message.
+		err = errors.New("the model returned an empty brief")
+	}
 	if err != nil {
 		logger.Errorf("Failed to generate brief: %v", err)
 		// A failed run must not be silent: notify via Telegram (with a fresh
